@@ -11,7 +11,10 @@ export class StorageManager {
 
   async init() {
     const library = window.AuraSoundLibrary;
-    // The Android bridge is installed before the WebView loads the app.
+    const android = window.androidBridge || window.Capacitor?.getPlatform?.() === 'android';
+    if (android && (!NativeMusicStorage.isAvailable() || typeof library?.isInitialized !== 'function')) {
+      throw new Error('Android 음악 저장소 연결에 실패했습니다.');
+    }
     const initialized = library?.isInitialized();
     try {
       await this.openWebDatabase();
@@ -66,8 +69,6 @@ export class StorageManager {
   }
 
   async reconcileMusicFiles(library, files, ids, migrate) {
-    // Mark complete only after all three stores and any surviving audio have
-    // been reconciled. A killed process can resume the same migration.
     const names = JSON.parse(files.listMusicFiles());
     const [tracks, playlists, state] = migrate ? await Promise.all([
       this.getAllTracks(), this.getAllPlaylists(), this.getAllState()
@@ -88,7 +89,6 @@ export class StorageManager {
       const { fileBlob, ...record } = track;
       if (!onDisk.has(record.filePath)) {
         const prior = ids.has(record.id) && JSON.parse(library.readRecord('tracks', record.id));
-        // beginImport uses the track ID and the original file name.
         const existing = filesById.get(record.id);
         if (prior && onDisk.has(prior.filePath)) record.filePath = prior.filePath;
         else if (existing) record.filePath = 'Music/' + existing;
@@ -110,7 +110,6 @@ export class StorageManager {
     for (const name of names) {
       const filePath = 'Music/' + name;
       if (paths.has(filePath)) continue;
-      // Older ZIP restores prepended the numeric position in the archive.
       const match = importedName.exec(name);
       if (match && filesById.get(match[1]) !== name) continue;
       const id = match ? match[1] : 'recovered_' + name;
@@ -121,7 +120,7 @@ export class StorageManager {
       const stem = fileName.replace(/\.[^.]+$/, '');
       const separator = stem.indexOf('-');
       const record = {
-        ...metadata, id, filePath, fileName, folderPath: 'Music', folderName: 'AuraSound Music',
+        ...metadata, id, filePath, fileName,
         title: metadata.title || (separator >= 0 && stem.slice(separator + 1).trim()) || stem,
         artist: metadata.artist || (separator >= 0 && stem.slice(0, separator).trim()) || 'Unknown Artist',
         playCount: 0, recoveredFromFile: true
@@ -169,48 +168,80 @@ export class StorageManager {
     return this.runTransaction(['audioFiles'], 'readonly', tx => tx.objectStore('audioFiles').get(id));
   }
 
-  async saveTracks(tracks) {
+  async writeRecords(store, records) {
+    if (!records.length) return;
+    if (this.library) return this.library.putRecords(store, JSON.stringify(records));
+    return this.runTransaction([store], 'readwrite', tx => {
+      const target = tx.objectStore(store);
+      for (const record of records) target.put(record);
+    });
+  }
+
+  async readRecords(store) {
+    if (this.library) return this.readLibrary(store);
+    return this.runTransaction([store], 'readonly', tx => tx.objectStore(store).getAll());
+  }
+
+  async removeRecord(store, id) {
+    if (this.library) return this.library.removeRecord(store, id);
+    return this.runTransaction([store], 'readwrite', tx => tx.objectStore(store).delete(id));
+  }
+
+  saveTracks(tracks) {
+    return this.writeRecords('tracks', tracks.map(({ fileBlob, ...metadata }) => metadata));
+  }
+
+  getAllTracks() {
+    return this.readRecords('tracks');
+  }
+
+  async removeTracks(ids, playlists, entries) {
     if (this.library) {
-      const records = tracks.map(({ fileBlob, ...record }) => record);
-      this.library.putRecords('tracks', JSON.stringify(records));
+      this.library.removeTracks(JSON.stringify(ids), JSON.stringify(playlists), JSON.stringify(entries));
+      if (this.db) {
+        await this.runTransaction(['coverSources'], 'readwrite', tx => {
+          const covers = tx.objectStore('coverSources');
+          for (const id of ids) covers.delete('track:' + id);
+        }).catch(error => console.warn('커버 원본 삭제 실패', error));
+      }
       return;
     }
-    return this.runTransaction(['tracks'], 'readwrite', tx => {
-      const store = tx.objectStore('tracks');
-      for (const track of tracks) {
-        const { fileBlob, ...metadata } = track || {};
-        store.put(metadata);
-      }
-    });
-  }
-
-  async getAllTracks() {
-    if (this.library) return this.readLibrary('tracks');
-    return this.runTransaction(['tracks'], 'readonly', tx => tx.objectStore('tracks').getAll());
-  }
-
-  async deleteTrack(id) {
-    if (this.library) return this.library.removeRecord('tracks', id);
-    const stores = this.browserAudio ? ['tracks', 'audioFiles'] : ['tracks'];
+    const stores = ['tracks', 'playlists', 'appState', 'coverSources'];
+    if (this.browserAudio) stores.push('audioFiles');
     return this.runTransaction(stores, 'readwrite', tx => {
-      tx.objectStore('tracks').delete(id);
-      if (this.browserAudio) tx.objectStore('audioFiles').delete(id);
+      const tracks = tx.objectStore('tracks');
+      const covers = tx.objectStore('coverSources');
+      const files = this.browserAudio && tx.objectStore('audioFiles');
+      for (const id of ids) {
+        tracks.delete(id);
+        covers.delete('track:' + id);
+        if (files) files.delete(id);
+      }
+      for (const item of playlists) tx.objectStore('playlists').put(item);
+      for (const entry of entries) tx.objectStore('appState').put(entry);
     });
   }
 
-  async savePlaylist(playlist) {
-    if (this.library) return this.library.putRecords('playlists', JSON.stringify([playlist]));
-    return this.runTransaction(['playlists'], 'readwrite', tx => { tx.objectStore('playlists').put(playlist); });
+  savePlaylist(playlist) {
+    return this.savePlaylists([playlist]);
   }
 
-  async getAllPlaylists() {
-    if (this.library) return this.readLibrary('playlists');
-    return this.runTransaction(['playlists'], 'readonly', tx => tx.objectStore('playlists').getAll());
+  savePlaylists(playlists) {
+    return this.writeRecords('playlists', playlists);
   }
 
-  async deletePlaylist(id) {
-    if (this.library) return this.library.removeRecord('playlists', id);
-    return this.runTransaction(['playlists'], 'readwrite', tx => { tx.objectStore('playlists').delete(id); });
+  getAllPlaylists() {
+    return this.readRecords('playlists');
+  }
+
+  deletePlaylist(id) {
+    return this.removeRecord('playlists', id);
+  }
+
+  // Cover originals live in IndexedDB even when the catalog is backed by Android.
+  async getAllCoverSources() {
+    if (!this.db && !this.library) return [];
+    return this.runTransaction(['coverSources'], 'readonly', tx => tx.objectStore('coverSources').getAll());
   }
 
   async getCoverSource(id) {
@@ -230,9 +261,8 @@ export class StorageManager {
     if (this.db) await this.runTransaction(['coverSources'], 'readwrite', tx => tx.objectStore('coverSources').delete(id));
   }
 
-  async deleteStateKey(key) {
-    if (this.library) return this.library.removeRecord('appState', key);
-    return this.runTransaction(['appState'], 'readwrite', tx => tx.objectStore('appState').delete(key));
+  deleteStateKey(key) {
+    return this.removeRecord('appState', key);
   }
 
   async savePlaybackState(trackId, position) {
@@ -242,15 +272,8 @@ export class StorageManager {
     ]);
   }
 
-  async saveStateEntries(entries) {
-    if (this.library) {
-      this.library.putRecords('appState', JSON.stringify(entries));
-      return;
-    }
-    return this.runTransaction(['appState'], 'readwrite', tx => {
-      const store = tx.objectStore('appState');
-      for (const entry of entries) store.put(entry);
-    });
+  saveStateEntries(entries) {
+    return this.writeRecords('appState', entries);
   }
 
   async getStateKey(key) {
@@ -259,9 +282,8 @@ export class StorageManager {
       .then(record => record !== undefined ? record.value : null);
   }
 
-  async getAllState() {
-    if (this.library) return this.readLibrary('appState');
-    return this.runTransaction(['appState'], 'readonly', tx => tx.objectStore('appState').getAll());
+  getAllState() {
+    return this.readRecords('appState');
   }
 
   async clearAll() {

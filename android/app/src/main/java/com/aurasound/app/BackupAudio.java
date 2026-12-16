@@ -67,7 +67,6 @@ final class BackupAudio {
     static boolean restore(File extracted, File destination, boolean shared, byte[] buffer) throws IOException {
         if (!shared) return extracted.renameTo(destination);
 
-        // Preserve the shared ZIP entry until every track has its own file.
         File copy = File.createTempFile(".shared-audio-", ".part", extracted.getParentFile());
         try {
             try (FileInputStream input = new FileInputStream(extracted);

@@ -4,7 +4,6 @@ export class AudioPlayer {
     this.currentTrackId = null;
     this.currentTime = 0;
     this.duration = 0;
-    this.playbackRate = 1;
     this.paused = true;
     this.src = '';
     this.volume = 1;
@@ -13,42 +12,11 @@ export class AudioPlayer {
     this.clockRunning = false;
     this.timeTimer = null;
 
-    this.audio = {
-      get currentTime() {
-        return this._owner.getCurrentTime();
-      },
-      set currentTime(value) {
-        this._owner.seekTo(value);
-      },
-      get duration() {
-        return this._owner.duration;
-      },
-      get playbackRate() {
-        return this._owner.playbackRate;
-      },
-      set playbackRate(value) {
-        this._owner.setPlaybackRate(value);
-      },
-      get paused() {
-        return this._owner.paused;
-      },
-      get src() {
-        return this._owner.src;
-      },
-      set src(value) {
-        this._owner.setSrc(value);
-      },
-      play: () => this.play(),
-      pause: () => this.pause(),
-      fastSeek: value => this.seekTo(value),
-      _owner: this
-    };
-
     window.__auraSoundNativePlaybackState = (
       playing,
       positionMs,
       durationMs,
-      playbackSpeed,
+      _reserved,
       nativeTrackId = ''
     ) => {
       const activeTrackId = window.app?.state?.currentTrackId;
@@ -66,7 +34,6 @@ export class AudioPlayer {
       this.currentTime = this.lastStatePosition;
       if (durationMs > 0) this.duration = durationMs / 1000;
       else if (!sameTrack) this.duration = 0;
-      this.playbackRate = playbackSpeed > 0 ? playbackSpeed : 1;
       this.lastStateAt = performance.now();
 
       if (playing) this.startTimeUpdates();
@@ -141,14 +108,15 @@ export class AudioPlayer {
     }
   }
 
-  async playTrack(track) {
-    await this.loadTrack(track);
-    this.play();
-  }
-
   releaseTrack(trackId) {
     if (String(this.currentTrackId) !== String(trackId)) return;
     this.send('stop');
+    this.reset();
+    this.emit('playstate', false);
+  }
+
+  reset() {
+    this.stopTimeUpdates();
     this.currentTrackId = null;
     this.src = '';
     this.paused = true;
@@ -157,8 +125,6 @@ export class AudioPlayer {
     this.lastStateAt = 0;
     this.lastStatePosition = 0;
     this.clockRunning = false;
-    this.stopTimeUpdates();
-    this.emit('playstate', false);
   }
 
   play() {
@@ -200,7 +166,7 @@ export class AudioPlayer {
       const elapsed = (performance.now() - this.lastStateAt) / 1000;
       return Math.min(
         this.duration || Infinity,
-        this.lastStatePosition + elapsed * this.playbackRate
+        this.lastStatePosition + elapsed
       );
     }
     return this.currentTime;
@@ -232,34 +198,6 @@ export class AudioPlayer {
     this.send('volume', { volume: this.volume });
   }
 
-  setPlaybackRate(speed) {
-    if (!Number.isFinite(speed) || speed <= 0) return;
-    this.playbackRate = speed;
-    this.send('speed', { speed });
-  }
-
-  cycleSpeed() {
-    const speeds = [0.5, 1.0, 1.25, 1.5, 2.0];
-    const index = speeds.findIndex(value => value === this.playbackRate);
-    const next = speeds[(index < 0 ? 1 : index + 1) % speeds.length];
-    this.setPlaybackRate(next);
-    return next;
-  }
-
-  setSrc(value) {
-    if (!value) {
-      this.src = '';
-      this.paused = true;
-      this.clockRunning = false;
-      this.stopTimeUpdates();
-      this.send('stop');
-      return;
-    }
-    this.clockRunning = false;
-    this.stopTimeUpdates();
-    this.src = value;
-  }
-
   startTimeUpdates() {
     if (this.timeTimer || document.visibilityState === 'hidden') return;
     this.timeTimer = window.setInterval(() => {
@@ -286,13 +224,5 @@ export class AudioPlayer {
       this.startTimeUpdates();
       this.emit('timeupdate', { currentTime: this.getCurrentTime(), duration: this.duration });
     }
-  }
-
-  destroy() {
-    this.stopTimeUpdates();
-    this.send('stop');
-    this.src = '';
-    this.paused = true;
-    this.clockRunning = false;
   }
 }

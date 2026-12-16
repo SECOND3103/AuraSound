@@ -7,7 +7,6 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.webkit.WebView;
 
-/** Keeps a split-window drag alive if WebView loses its touch sequence during a focus change. */
 final class SplitWindowScroll implements View.OnTouchListener {
     private final Activity activity;
     private final WebView web;
@@ -63,7 +62,6 @@ final class SplitWindowScroll implements View.OnTouchListener {
             afterBlur = false;
             if (probing) {
                 velocity.addMovement(event);
-                // Deliver taps as usual but retain the stream even if the unfocused WebView declines DOWN.
                 web.onTouchEvent(event);
                 return true;
             }
@@ -91,7 +89,6 @@ final class SplitWindowScroll implements View.OnTouchListener {
         lastX = event.getX();
         lastY = event.getY();
         if (!startedDragging && Math.max(Math.abs(downX - lastX), Math.abs(downY - lastY)) >= config.getScaledTouchSlop()) {
-            // A long press belongs to the WebView unless a drag had already started before focus changed.
             if (event.getEventTime() - event.getDownTime() >= ViewConfiguration.getLongPressTimeout()) {
                 touching = false;
                 return false;
@@ -109,7 +106,6 @@ final class SplitWindowScroll implements View.OnTouchListener {
                 touching = false;
                 return false;
             }
-            // From this point the page scrolls the element under DOWN. Cancel any pending tap/long press.
             MotionEvent cancel = MotionEvent.obtain(event);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
             web.onTouchEvent(cancel);

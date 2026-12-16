@@ -23,8 +23,10 @@ final class BackupMetadata {
     private static final String FORMAT = "AuraSoundBackup";
     private static final String MANIFEST = "manifest.json";
     private static final String JSON_SUFFIX = ".json";
-    private static final List<String> ARRAY_KEYS = Arrays.asList("tracks", "playlists", "appState");
-    private static final List<String> OBJECT_KEYS = Arrays.asList("artistCovers", "albumCovers", "albumTrackOrder");
+    private static final List<String> ARRAY_KEYS = Arrays.asList(
+            "tracks", "playlists", "appState", "coverSources", "recentQueries");
+    private static final List<String> OBJECT_KEYS = Arrays.asList(
+            "artistCovers", "albumCovers", "albumTrackOrder", "artistTrackOrder", "artistHiddenTracks");
 
     private BackupMetadata() {}
 
@@ -72,7 +74,6 @@ final class BackupMetadata {
 
     private static void writeEntry(ZipOutputStream zip, String name, Object value) throws IOException, JSONException {
         zip.putNextEntry(new ZipEntry(name));
-        // Flush each entry without closing the archive. Avoid a full JSON string and UTF-8 byte copy.
         JsonWriter writer = new JsonWriter(new BufferedWriter(new OutputStreamWriter(zip, StandardCharsets.UTF_8)));
         writeValue(writer, value);
         writer.flush();
@@ -107,7 +108,6 @@ final class BackupMetadata {
     }
 
     private static JsonReader entryReader(ZipInputStream zip) {
-        // ZipInputStream returns EOF at the end of this entry. The reader must not close the ZIP.
         return new JsonReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
     }
 

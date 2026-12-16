@@ -71,6 +71,22 @@ public class BackupMetadataTest {
     }
 
     @Test
+    public void preservesSearchHistoryArtistPreferencesAndOriginalCoverCrops() throws Exception {
+        JSONObject crop = new JSONObject().put("zoom", 1.7).put("x", 38).put("y", 74);
+        JSONObject cover = new JSONObject().put("id", "artist:가수")
+                .put("sourceData", "data:image/jpeg;base64,YWJj").put("settings", crop);
+        JSONObject source = new JSONObject()
+                .put("coverSources", new JSONArray().put(cover))
+                .put("recentQueries", new JSONArray().put("가수").put("song"))
+                .put("artistTrackOrder", new JSONObject().put("가수", new JSONArray().put("b").put("a")))
+                .put("artistHiddenTracks", new JSONObject().put("가수", new JSONArray().put("c")));
+        JSONObject restored = roundTrip(source, 2);
+        for (String key : new String[] {"coverSources", "recentQueries", "artistTrackOrder", "artistHiddenTracks"}) {
+            assertEquals(source.get(key).toString(), restored.get(key).toString());
+        }
+    }
+
+    @Test
     public void rejectsTruncatedOrTrailingJson() throws Exception {
         for (String invalid : new String[]{"{\"cover\":", "{}{}"}) {
             ByteArrayOutputStream output = new ByteArrayOutputStream();

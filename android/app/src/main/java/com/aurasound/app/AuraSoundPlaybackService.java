@@ -1,10 +1,12 @@
 package com.aurasound.app;
 
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.AudioDeviceInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -12,7 +14,6 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
-import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.session.CommandButton;
@@ -26,7 +27,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 
 public final class AuraSoundPlaybackService extends MediaSessionService {
     private static final String ACTION_NOTIFICATION_DISMISSED = "com.aurasound.app.ACTION_MEDIA_NOTIFICATION_DISMISSED";
-    private static final int MEDIA_NOTIFICATION_ID = 3006;
+    private static final int MEDIA_REQUEST_CODE = 3006;
     private static volatile AuraSoundPlaybackService activeInstance;
     private MediaSession mediaSession;
     private final Handler persistenceHandler = new Handler(Looper.getMainLooper());
@@ -40,6 +41,43 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
         }
     };
     private ExoPlayer player;
+    private AudioDeviceInfo preferredOutput;
+    private static final long SLEEP_AT_TRACK_END = -1L;
+    private final NotificationState notifications = new NotificationState();
+    private boolean pausedByEndTimer;
+    private volatile long sleepDeadline;
+    private final Runnable sleepTask = () -> {
+        sleepDeadline = 0L;
+        if (player != null) player.pause();
+    };
+
+    static long getSleepDeadline() {
+        AuraSoundPlaybackService service = activeInstance;
+        return service == null ? 0L : service.sleepDeadline;
+    }
+
+    static void setSleepDeadline(long deadline) {
+        AuraSoundPlaybackService service = activeInstance;
+        if (service == null) return;
+        service.persistenceHandler.removeCallbacks(service.sleepTask);
+        service.sleepDeadline = deadline;
+        service.player.setPauseAtEndOfMediaItems(deadline == SLEEP_AT_TRACK_END);
+        if (deadline > 0L) {
+            service.persistenceHandler.postDelayed(service.sleepTask, Math.max(0L, deadline - System.currentTimeMillis()));
+        }
+    }
+
+    static AudioDeviceInfo preferredOutput() {
+        return activeInstance == null ? null : activeInstance.preferredOutput;
+    }
+
+    static boolean preferOutput(AudioDeviceInfo device) {
+        AuraSoundPlaybackService service = activeInstance;
+        if (service == null || service.player == null) return false;
+        service.player.setPreferredAudioDevice(device);
+        service.preferredOutput = device;
+        return true;
+    }
     private Player.Listener playerListener;
 
     @Override
@@ -47,10 +85,20 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
         super.onCreate();
         activeInstance = this;
         setMediaNotificationProvider(new AuraSoundMediaNotificationProvider(this));
-        setShowNotificationForIdlePlayer(1);
+        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER);
         this.player = new ExoPlayer.Builder(this).setAudioAttributes(new AudioAttributes.Builder().setUsage(1).setContentType(2).build(), true).setHandleAudioBecomingNoisy(true).setMaxSeekToPreviousPositionMs(0L).build();
         this.player.setVolume(Math.max(0.0f, Math.min(1.0f, getSharedPreferences("aurasound_playback", 0).getFloat("volume", 0.15f))));
         Player.Listener listener = new Player.Listener() {
+            @Override
+            public void onPlayWhenReadyChanged(boolean ready, int reason) {
+                if (ready) {
+                    pausedByEndTimer = false;
+                    if (notifications.onPlay()) triggerNotificationUpdate();
+                } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && sleepDeadline == SLEEP_AT_TRACK_END) {
+                    finishEndTimer();
+                }
+            }
+
             @Override
             public void onIsPlayingChanged(boolean z) {
                 AuraSoundPlaybackService.this.persistPlaybackState();
@@ -62,12 +110,16 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
             }
 
             @Override
-            public void onPlaybackStateChanged(int i) {
-                AuraSoundPlaybackService.this.persistPlaybackState();
-                AuraSoundPlaybackService.this.sendPlaybackState();
-                if (i != 4 || AuraSoundPlaybackService.this.player.hasNextMediaItem()) {
-                    return;
+            public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_IDLE && player.getPlayerError() == null && notifications.enabled()) {
+                    dismissNotificationAndStop();
+                } else {
+                    persistPlaybackState();
                 }
+                sendPlaybackState();
+                if (state != Player.STATE_ENDED || player.hasNextMediaItem()) return;
+                if (sleepDeadline == SLEEP_AT_TRACK_END) finishEndTimer();
+                if (pausedByEndTimer) return;
                 MainActivity.sendMediaAction("ended", AuraSoundPlaybackService.this.player.getCurrentMediaItem() == null ? null : AuraSoundPlaybackService.this.player.getCurrentMediaItem().mediaId);
             }
 
@@ -76,7 +128,7 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
                 AuraSoundPlaybackService.this.persistPlaybackState();
                 if (mediaItem != null) {
                     if (i == 1 || i == 2) {
-                        MainActivity.sendMediaAction("nativeTransition", mediaItem.mediaId);
+                        MainActivity.sendMediaAction("nativeTransition", mediaItem.mediaId, player.getCurrentMediaItemIndex());
                     }
                 }
                 AuraSoundPlaybackService.this.sendPlaybackState();
@@ -84,11 +136,6 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
 
             @Override
             public void onTimelineChanged(androidx.media3.common.Timeline timeline, int reason) {
-                AuraSoundPlaybackService.this.sendPlaybackState();
-            }
-
-            @Override
-            public void onPlaybackParametersChanged(PlaybackParameters playbackParameters) {
                 AuraSoundPlaybackService.this.sendPlaybackState();
             }
 
@@ -106,7 +153,20 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
         };
         this.playerListener = listener;
         this.player.addListener(listener);
-        this.mediaSession = new MediaSession.Builder(this, this.player).setSessionActivity(PendingIntent.getActivity(this, MEDIA_NOTIFICATION_ID, new Intent(this, (Class<?>) MainActivity.class).setFlags(603979776), 201326592)).setCallback((MediaSession.Callback) new AuraSoundMediaSessionCallback()).build();
+        this.mediaSession = new MediaSession.Builder(this, this.player).setSessionActivity(PendingIntent.getActivity(this, MEDIA_REQUEST_CODE, new Intent(this, (Class<?>) MainActivity.class).setFlags(603979776), 201326592)).setCallback((MediaSession.Callback) new AuraSoundMediaSessionCallback()).build();
+    }
+
+    private void finishEndTimer() {
+        pausedByEndTimer = true;
+        player.pause();
+        setSleepDeadline(0);
+        MainActivity.sendMediaAction("sleepTimerEnded", null);
+    }
+
+    @Override
+    public ListenableFuture<Void> onUpdateNotificationAsync(MediaSession session, boolean startInForegroundRequired) {
+        if (!notifications.enabled()) return Futures.immediateVoidFuture();
+        return super.onUpdateNotificationAsync(session, startInForegroundRequired);
     }
 
     public void persistPlaybackState() {
@@ -132,23 +192,61 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
         long duration = exoPlayer.getDuration();
         long j = (duration == C.TIME_UNSET || duration < 0) ? 0L : duration;
         MediaItem currentMediaItem = this.player.getCurrentMediaItem();
-        MainActivity.sendPlaybackState(this.player.isPlaying(), Math.max(0L, this.player.getCurrentPosition()), j, this.player.getPlaybackParameters().speed, currentMediaItem == null ? "" : currentMediaItem.mediaId);
+        MainActivity.sendPlaybackState(this.player.isPlaying(), Math.max(0L, this.player.getCurrentPosition()), j, 1f, currentMediaItem == null ? "" : currentMediaItem.mediaId);
+    }
+
+    static final class NotificationState {
+        private boolean enabled;
+        private long generation;
+
+        boolean onPlay() {
+            if (enabled) return false;
+            enabled = true;
+            return true;
+        }
+
+        boolean enabled() {
+            return enabled;
+        }
+
+        void dismiss() {
+            enabled = false;
+            generation++;
+        }
+
+        long generation() {
+            return generation;
+        }
+
+        boolean accepts(long request) {
+            return enabled && generation == request;
+        }
     }
 
     private final class AuraSoundMediaNotificationProvider implements MediaNotification.Provider {
         private final DefaultMediaNotificationProvider delegate;
+        private final PendingIntent dismissIntent;
 
         AuraSoundMediaNotificationProvider(Context context) {
-            DefaultMediaNotificationProvider defaultMediaNotificationProvider = new DefaultMediaNotificationProvider(context);
-            this.delegate = defaultMediaNotificationProvider;
-            defaultMediaNotificationProvider.setSmallIcon(R.drawable.ic_stat_aurasound);
+            delegate = new DefaultMediaNotificationProvider.Builder(context).build();
+            delegate.setSmallIcon(R.drawable.ic_stat_aurasound);
+            Intent dismiss = new Intent(context, NotificationDismissReceiver.class).setAction(ACTION_NOTIFICATION_DISMISSED);
+            dismissIntent = PendingIntent.getBroadcast(context, MEDIA_REQUEST_CODE, dismiss,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
+
+        private MediaNotification withDismissAction(MediaNotification media) {
+            media.notification.deleteIntent = dismissIntent;
+            return media;
         }
 
         @Override
-        public MediaNotification createNotification(MediaSession mediaSession, ImmutableList<CommandButton> immutableList, MediaNotification.ActionFactory actionFactory, MediaNotification.Provider.Callback callback) {
-            MediaNotification mediaNotificationCreateNotification = this.delegate.createNotification(mediaSession, immutableList, actionFactory, callback);
-            mediaNotificationCreateNotification.notification.deleteIntent = PendingIntent.getBroadcast(AuraSoundPlaybackService.this, AuraSoundPlaybackService.MEDIA_NOTIFICATION_ID, new Intent(AuraSoundPlaybackService.this, (Class<?>) NotificationDismissReceiver.class).setAction(AuraSoundPlaybackService.ACTION_NOTIFICATION_DISMISSED), 201326592);
-            return mediaNotificationCreateNotification;
+        public MediaNotification createNotification(MediaSession session, ImmutableList<CommandButton> buttons,
+                MediaNotification.ActionFactory actions, MediaNotification.Provider.Callback callback) {
+            long request = notifications.generation();
+            return withDismissAction(delegate.createNotification(session, buttons, actions, updated -> {
+                if (notifications.accepts(request)) callback.onNotificationChanged(withDismissAction(updated));
+            }));
         }
 
         @Override
@@ -162,13 +260,16 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
         }
     }
 
-    public void dismissNotificationAndStop() {
+    private void dismissNotificationAndStop() {
+        notifications.dismiss();
         ExoPlayer exoPlayer = this.player;
         if (exoPlayer != null) {
             exoPlayer.pause();
             persistPlaybackState();
         }
-        this.persistenceHandler.removeCallbacks(this.persistenceTask);
+        persistenceHandler.removeCallbacks(persistenceTask);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        getSystemService(NotificationManager.class).cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID);
         stopSelf();
     }
 
@@ -192,10 +293,12 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
 
         @Override
         public ListenableFuture<MediaSession.ConnectionResult> onConnectAsync(MediaSession mediaSession, MediaSession.ControllerInfo controllerInfo) {
+            Player.Commands.Builder commands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+                    .remove(Player.COMMAND_SET_SPEED_AND_PITCH);
             if (mediaSession.isMediaNotificationController(controllerInfo)) {
-                return Futures.immediateFuture(new MediaSession.ConnectionResult.AcceptedResultBuilder(mediaSession, controllerInfo).setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon().remove(7).remove(9).build()).setMediaButtonPreferences(ImmutableList.of(new CommandButton.Builder(CommandButton.ICON_PREVIOUS).setPlayerCommand(6).setDisplayName("Previous").build(), new CommandButton.Builder(CommandButton.ICON_NEXT).setPlayerCommand(8).setDisplayName("Next").build())).build());
+                return Futures.immediateFuture(new MediaSession.ConnectionResult.AcceptedResultBuilder(mediaSession, controllerInfo).setAvailablePlayerCommands(commands.remove(7).remove(9).build()).setMediaButtonPreferences(ImmutableList.of(new CommandButton.Builder(CommandButton.ICON_PREVIOUS).setPlayerCommand(6).setDisplayName("Previous").build(), new CommandButton.Builder(CommandButton.ICON_NEXT).setPlayerCommand(8).setDisplayName("Next").build())).build());
             }
-            return Futures.immediateFuture(new MediaSession.ConnectionResult.AcceptedResultBuilder(mediaSession, controllerInfo).build());
+            return Futures.immediateFuture(new MediaSession.ConnectionResult.AcceptedResultBuilder(mediaSession, controllerInfo).setAvailablePlayerCommands(commands.build()).build());
         }
     }
 
@@ -216,6 +319,8 @@ public final class AuraSoundPlaybackService extends MediaSessionService {
 
     @Override
     public void onDestroy() {
+        notifications.dismiss();
+        persistenceHandler.removeCallbacks(sleepTask);
         this.persistenceHandler.removeCallbacks(this.persistenceTask);
         if (activeInstance == this) {
             activeInstance = null;

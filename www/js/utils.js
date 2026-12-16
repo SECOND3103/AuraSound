@@ -1,14 +1,3 @@
-// Shared utilities
-
-export function formatBytes(bytes) {
-  if (!bytes) return '0 B';
-
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const index = Math.floor(Math.log(bytes) / Math.log(1024));
-  const value = (bytes / Math.pow(1024, index)).toFixed(index ? 2 : 0);
-  return `${value} ${units[index]}`;
-}
-
 export function escapeHtml(str) {
   if (!str) return '';
 
@@ -36,15 +25,4 @@ export function formatTime(secs) {
   const minutes = Math.floor(secs / 60);
   const seconds = Math.floor(secs % 60);
   return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
-}
-
-export function getTrackFolderName(track) {
-  return track.folderName || '추가된 음악';
-}
-
-export function buildTrackSearchText(track) {
-  return [track.title, track.artist, track.album, track.albumArtist]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
 }

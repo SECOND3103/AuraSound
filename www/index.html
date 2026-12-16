@@ -6,11 +6,62 @@
   <meta name="color-scheme" content="dark">
   <title>AuraSound - Offline Music Player</title>
   <link rel="preload" href="fonts/material-symbols-rounded.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=1.0.4">
-  <link rel="stylesheet" href="detail.css?v=1.0.4">
-  <script type="module" src="./js/app.js?v=1.0.4"></script>
+  <link rel="preload" href="fonts/PretendardVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css?v=1.1.0">
+  <link rel="stylesheet" href="detail.css?v=1.1.0">
+  <link rel="stylesheet" href="browse.css?v=1.1.0">
+  <script type="module" src="./js/app.js?v=1.1.0"></script>
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="M21 12H3m9-9-9 9 9 9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-shuffle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 5h1.2c3.1 0 4.6 1.5 6.9 4.5m3.8 5c2.3 3 3.8 4.5 6.8 4.5h2M1 19h1.2c3.8 0 5.6-3 9.8-8.6C14.8 6.8 16.2 5 20 5h2m-4-4 4 4-4 4m0 6 4 4-4 4" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 19H5.8A3.8 3.8 0 0 1 2 15.2V6.8A3.8 3.8 0 0 1 5.8 3h12.4A3.8 3.8 0 0 1 22 6.8v8.4a3.8 3.8 0 0 1-3.8 3.8H11m3.2-3.6-3.6 3.6 3.6 3.6" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-repeat-one" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 19H5.8A3.8 3.8 0 0 1 2 15.2V6.8A3.8 3.8 0 0 1 5.8 3H7m10 0h1.2A3.8 3.8 0 0 1 22 6.8v8.4a3.8 3.8 0 0 1-3.8 3.8H11m3.2-3.6-3.6 3.6 3.6 3.6M9.7 3.7c1.4 0 2.4-.5 2.9-2v10" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-timer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="14" r="9"/><path d="M9 1h6m-3 0v2m0 6v5"/></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="4.5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19.5" r="1.5"/></symbol>
+    <symbol id="icon-add" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="icon-cross" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="icon-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3 3 7l4 4M3 7h11a7 7 0 0 1 0 14H5"/></symbol>
+    <symbol id="icon-reorder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 6.5h20M2 12h20M2 17.5h20"/></symbol>
+    <symbol id="icon-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linejoin="round" d="m2 22 2-6L17 3a2.7 2.7 0 0 1 4 4L8 20z"/></symbol>
+    <symbol id="icon-sort" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h20m-14-5 4-4 4 4m-8 10 4 4 4-4"/></symbol>
+    <symbol id="icon-select" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="6" height="6" rx="1"/><path stroke-linecap="round" stroke-linejoin="round" d="M12 5h9M12 12h9M12 19h9M2 17l2.4 2.5L9 14"/></symbol>
+    <symbol id="icon-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2.5 2.5h7v7h-7zm12 0h7v7h-7zm-12 12h7v7h-7zm12 0h7v7h-7z"/></symbol>
+    <symbol id="icon-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 4h2M8 4h14M2 12h2M8 12h14M2 20h2M8 20h14"/></symbol>
+    <symbol id="icon-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="12" r="2.6"/><circle cx="19" cy="5" r="2.6"/><circle cx="19" cy="19" r="2.6"/><path d="M7.3 10.8 16.7 6.2M7.3 13.2l9.4 4.6"/></symbol>
+    <symbol id="icon-pin" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+      <path d="m3.1 9.6 5.6-1.4 5.2-5.1a3 3 0 0 1 4.3 0l2.7 2.7a3 3 0 0 1 0 4.3l-5.1 5.2-1.4 5.6Z"/>
+      <path d="M8.7 15.3 2 22" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="icon-follow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <path d="M4 1v8M0 5h8M6 22v-1c0-2.8 2.4-3.7 5.4-5.5 1.4-.8 1.5-1.5.4-2.8A6 6 0 0 1 10 8.3a4.5 4.5 0 1 1 9 0 6 6 0 0 1-1.8 4.4c-1.1 1.3-1 2 .4 2.8 3 1.8 5.4 2.7 5.4 5.5v1Z"/>
+    </symbol>
+    <symbol id="icon-saved" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="currentColor"/><path d="m6.8 12 3.4 3.4 7-7" stroke="#121212" stroke-width="2" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-add-circle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path stroke-linecap="round" d="M12 7v10M7 12h10"/></symbol>
+    <symbol id="icon-cover" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linejoin="round" d="M12 2H3a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h18a1 1 0 0 0 1-1v-9M8 16l1-4L18.5 2.5a2.1 2.1 0 0 1 3 3L12 15z"/></symbol>
+    <symbol id="icon-delete" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linejoin="round" d="M2 6h20M5 6l1.5 15h11L19 6M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="icon-tick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" d="m2 13 6 6L22 4"/></symbol>
+    <symbol id="icon-minus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M7 12h10"/></symbol>
+    <symbol id="icon-enqueue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 1v8M0 5h8m3 0h7a2.5 2.5 0 0 1 0 5H8m-5 6h18M3 22h18"/></symbol>
+    <symbol id="icon-queue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="5" rx="2.5"/><path d="M3 15h18M3 21h18"/></symbol>
+    <symbol id="icon-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3.2"/></symbol>
+    <symbol id="icon-artist" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 21H2v-2c0-2.5 3-3.5 6-5.6v-1a6 6 0 0 1-2-4.8C6 4.5 7.4 2 10.5 2s4.7 2.5 4.7 5.6c0 1.9-.7 3.5-2.2 4.8l.6 1.3 1.5 1M21 11v7"/><circle cx="19" cy="18.8" r="2.3"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10.3" cy="10.3" r="8"/><path stroke-linecap="round" d="m16.3 16.3 5.2 5.2"/></symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12H3m8-8-8 8 8 8"/></symbol>
+    <symbol id="icon-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" d="m3 8 9 9 9-9"/></symbol>
+    <symbol id="icon-headset" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+      <path d="M1.5 13a10.5 10.5 0 0 1 21 0M1.5 13H5q1.5 0 2.4 1.6l1.7 3.08A2.4 2.4 0 0 1 4.9 20L2 14.8Q1.5 14 1.5 13ZM22.5 13H19q-1.5 0-2.4 1.6l-1.7 3.08A2.4 2.4 0 0 0 19.1 20L22 14.8Q22.5 14 22.5 13Z"/>
+    </symbol>
+    <symbol id="icon-speaker" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="3" width="12" height="18" rx="2"/><circle cx="12" cy="14.5" r="2.6"/><circle cx="12" cy="7.3" r="1.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="icon-phone" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="3" width="12" height="18" rx="2"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="icon-tablet" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="icon-bt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m6 6 12 12-6 5V1l6 5L6 18"/></symbol>
+    <symbol id="icon-output" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 4H3v14h5m-3 3h3"/><rect x="11" y="3" width="10" height="18" rx="1.6"/><circle cx="16" cy="14.5" r="2.4"/><circle cx="16" cy="7" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path fill="currentColor" stroke="none" d="M5 2.8a.8.8 0 0 1 1.2-.7l15 9.2a.85.85 0 0 1 0 1.4l-15 9.2a.8.8 0 0 1-1.2-.7z"/></symbol>
+    <symbol id="icon-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><g fill="currentColor" stroke="none"><rect x="4" y="2" width="5" height="20" rx=".8"/><rect x="15" y="2" width="5" height="20" rx=".8"/></g></symbol>
+    <symbol id="icon-next" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke="none" fill="currentColor" d="M2 2.5q0-1 1-.5l15 8.8V2q0-1 1-1h2q1 0 1 1v20q0 1-1 1h-2q-1 0-1-1v-8.8L3 22q-1 .5-1-.5z"/></symbol>
+  </defs></svg>
   <div id="playback-shell" aria-busy="true">
   <div id="app">
     <!-- Top Header Bar -->
@@ -18,33 +69,29 @@
       <div class="browse-title-row">
       <div class="header-branding">
         <button type="button" class="profile-button clickable" id="btn-profile" aria-label="프로필 메뉴 열기" title="프로필">
-          <svg class="header-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <circle cx="12" cy="8" r="4"/>
-            <path d="M4 19a8 5 0 0 1 16 0v1H4z"/>
-          </svg>
+          <span class="account-initial">나</span>
         </button>
         <h1 id="browse-header-title">홈</h1>
       </div>
       <div class="browse-header-actions hidden" id="library-header-actions">
         <button type="button" class="btn-icon clickable" id="btn-library-search" aria-label="보관함 검색" aria-controls="library-search-box" aria-expanded="false">
           <svg class="header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <circle cx="10.8" cy="10.8" r="5.8"/>
-            <path d="m15 15 4 4"/>
+            <circle cx="10.5" cy="10.5" r="8.2"/>
+            <path d="m16.5 16.5 5 5"/>
           </svg>
         </button>
         <button type="button" class="btn-icon clickable" id="btn-library-add" aria-label="보관함에 추가" aria-controls="library-add-sheet-overlay" aria-haspopup="dialog">
           <svg class="header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <path d="M12 5v14M5 12h14"/>
+            <use href="#icon-add"/>
           </svg>
         </button>
       </div>
       </div>
       <div class="chip-filter-group library-category-tabs hidden" id="library-header-filters" role="group" aria-label="보관함 필터">
-        <button class="chip-filter clickable active" data-filter="all">전체</button>
-        <button class="chip-filter clickable" data-filter="tracks">음악</button>
-        <button class="chip-filter clickable" data-filter="artists">아티스트</button>
-        <button class="chip-filter clickable" data-filter="albums">앨범</button>
+        <button class="chip-filter clickable" data-filter="all" aria-label="필터 해제" disabled aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6"/></svg></button>
         <button class="chip-filter clickable" data-filter="playlists">플레이리스트</button>
+        <button class="chip-filter clickable" data-filter="albums">앨범</button>
+        <button class="chip-filter clickable" data-filter="artists">아티스트</button>
       </div>
     </header>
     <header class="app-header settings-app-header hidden" id="settings-app-header">
@@ -59,42 +106,42 @@
     <!-- Main View Container -->
     <div class="detail-navigation" data-detail-view="playlist-detail" hidden>
       <button class="btn-back clickable" id="btn-playlist-back" aria-label="뒤로가기">
-        <span class="material-symbols-rounded" aria-hidden="true">arrow_back</span>
+        <svg class="header-icon" aria-hidden="true"><use href="#icon-back"/></svg>
       </button>
       <div class="detail-title-window" aria-hidden="true"><span class="detail-navigation-title"></span></div>
       <div class="detail-nav-right">
         <button class="btn-icon detail-more clickable" id="btn-playlist-more" aria-label="플레이리스트 옵션">
-          <span class="material-symbols-rounded" aria-hidden="true">more_vert</span>
-        </button>
-        <button class="btn-primary-play clickable" id="btn-play-playlist" aria-label="전체 재생">
-          <span class="material-symbols-rounded" aria-hidden="true">play_arrow</span>
+          <svg class="header-icon" aria-hidden="true"><use href="#icon-more"/></svg>
         </button>
       </div>
+      <button class="btn-primary-play clickable" id="btn-play-playlist" aria-label="전체 재생">
+        <span class="material-symbols-rounded" aria-hidden="true">play_arrow</span>
+      </button>
     </div>
     <div class="detail-navigation" data-detail-view="artist-detail" hidden>
       <button class="btn-back clickable" id="btn-artist-back" aria-label="뒤로가기">
-        <span class="material-symbols-rounded" aria-hidden="true">arrow_back</span>
+        <svg class="header-icon" aria-hidden="true"><use href="#icon-back"/></svg>
       </button>
       <div class="detail-title-window" aria-hidden="true"><span class="detail-navigation-title"></span></div>
       <div class="detail-nav-right">
         <button class="btn-icon detail-more clickable" id="btn-artist-more" aria-label="아티스트 옵션">
-          <span class="material-symbols-rounded" aria-hidden="true">more_vert</span>
+          <svg class="header-icon" aria-hidden="true"><use href="#icon-more"/></svg>
         </button>
       </div>
     </div>
     <div class="detail-navigation" data-detail-view="album-detail" hidden>
       <button class="btn-back clickable" id="btn-album-back" aria-label="뒤로가기">
-        <span class="material-symbols-rounded" aria-hidden="true">arrow_back</span>
+        <svg class="header-icon" aria-hidden="true"><use href="#icon-back"/></svg>
       </button>
       <div class="detail-title-window" aria-hidden="true"><span class="detail-navigation-title"></span></div>
       <div class="detail-nav-right">
         <button class="btn-icon detail-more clickable" id="btn-album-more" aria-label="앨범 옵션">
-          <span class="material-symbols-rounded" aria-hidden="true">more_vert</span>
-        </button>
-        <button class="btn-primary-play clickable" id="btn-play-album" aria-label="전체 재생">
-          <span class="material-symbols-rounded" aria-hidden="true">play_arrow</span>
+          <svg class="header-icon" aria-hidden="true"><use href="#icon-more"/></svg>
         </button>
       </div>
+      <button class="btn-primary-play clickable" id="btn-play-album" aria-label="전체 재생">
+        <span class="material-symbols-rounded" aria-hidden="true">play_arrow</span>
+      </button>
     </div>
     <main class="content-area" id="content-area">
       <p class="startup-status" role="status">보관함을 여는 중…</p>
@@ -102,22 +149,36 @@
       <section id="view-home" class="view active">
         <div class="quick-grid" id="home-quick-grid"></div>
 
-        <div class="section-block">
+        <div class="section-block" hidden>
           <div class="section-header"><h3>최근</h3></div>
           <div class="horizontal-scroll home-recent-scroll" id="home-recently-played"></div>
         </div>
 
-        <div class="section-block">
+        <div class="section-block" hidden>
+          <div class="section-header"><h3>좋아하는 아티스트</h3></div>
+          <div class="horizontal-scroll" id="home-followed-artists"></div>
+        </div>
+
+        <div class="section-block" hidden>
           <div class="section-header"><h3>내가 즐겨 듣는 앨범</h3></div>
           <div class="horizontal-scroll" id="home-top-played"></div>
         </div>
+        <p id="home-empty" hidden>음악을 추가해 시작해보세요!</p>
       </section>
 
-      <!-- 2. Library View -->
+      <section id="view-search" class="view">
+        <div class="search-field" role="search"><svg aria-hidden="true"><use href="#icon-search"/></svg>
+          <input id="global-search" type="search" autocomplete="off" aria-label="음악 검색" placeholder="어떤 음악을 듣고 싶으세요?">
+          <button type="button" id="btn-clear-search" aria-label="검색어 지우기" class="hidden"><svg aria-hidden="true"><use href="#icon-cross"/></svg></button>
+        </div>
+        <div class="search-categories" role="group" aria-label="검색 필터" inert></div>
+        <div id="search-results"></div>
+      </section>
+      <!-- Library -->
       <section id="view-library" class="view">
         <div class="library-search-wrapper hidden" id="library-search-box">
           <span class="material-symbols-rounded search-icon">search</span>
-          <input type="text" id="library-search-input" aria-label="보관함 검색" placeholder="보관함에서 곡, 아티스트, 앨범 검색" autocomplete="off">
+          <input type="text" id="library-search-input" aria-label="내 라이브러리 검색" placeholder="내 라이브러리에서 검색" autocomplete="off">
           <button class="btn-icon hidden clickable" id="btn-clear-lib-search" aria-label="검색어 지우기">
             <span class="material-symbols-rounded">close</span>
           </button>
@@ -128,15 +189,11 @@
         <div class="library-controls library-controls-wrap">
           <div class="view-sort-group">
             <button class="library-sort-btn clickable" id="btn-open-sort">
-              <span class="material-symbols-rounded sort-icon">sort</span>
+              <svg class="action-glyph" aria-hidden="true"><use href="#icon-sort"/></svg>
               <span id="current-sort-label">최근 추가순</span>
             </button>
-            <button class="library-select-btn clickable" id="btn-select" aria-label="곡 선택">
-              <span class="material-symbols-rounded">checklist</span>
-              <span>선택</span>
-            </button>
             <button type="button" class="btn-icon clickable" id="btn-library-layout" aria-label="그리드 보기">
-              <span class="material-symbols-rounded" aria-hidden="true">grid_view</span>
+              <svg class="action-glyph" aria-hidden="true"><use href="#icon-grid"/></svg>
             </button>
           </div>
         </div>
@@ -147,7 +204,7 @@
       <section id="view-playlist-detail" class="view collection-detail collection-detail--playlist">
         <div class="detail-search-panel detail-search-panel--above-cover">
           <div class="library-search-wrapper">
-            <span class="material-symbols-rounded search-icon" aria-hidden="true">search</span>
+            <svg class="action-glyph search-icon" aria-hidden="true"><use href="#icon-search"/></svg>
             <input type="text" id="playlist-search-input" aria-label="플레이리스트에서 찾기" placeholder="플레이리스트에서 찾기" autocomplete="off">
             <button class="btn-icon hidden clickable" id="btn-clear-playlist-search" aria-label="검색어 지우기"><span class="material-symbols-rounded" aria-hidden="true">close</span></button>
           </div>
@@ -169,13 +226,16 @@
           </div>
         </div>
         <div class="playlist-detail-tools" aria-label="플레이리스트 편집 도구">
-          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-add"><span class="material-symbols-rounded" aria-hidden="true">add</span><span>추가</span></button>
-          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-edit"><span class="material-symbols-rounded" aria-hidden="true">reorder</span><span>수정</span></button>
-          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-info"><span class="material-symbols-rounded" aria-hidden="true">edit</span><span>이름 및 세부 정보</span></button>
-          <button type="button" class="library-sort-btn clickable" id="btn-open-pl-sort"><span class="material-symbols-rounded" aria-hidden="true">sort</span><span>정렬</span></button>
+          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-add"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add"/></svg><span>추가</span></button>
+          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-edit"><svg class="action-glyph" aria-hidden="true"><use href="#icon-reorder"/></svg><span>수정</span></button>
+          <button type="button" class="library-sort-btn clickable" id="btn-detail-pl-info"><svg class="action-glyph" aria-hidden="true"><use href="#icon-edit"/></svg><span>이름 및 세부 정보</span></button>
+          <button type="button" class="library-sort-btn clickable" id="btn-open-pl-sort"><svg class="action-glyph" aria-hidden="true"><use href="#icon-sort"/></svg><span>정렬</span></button>
+          <button type="button" class="library-sort-btn clickable" id="btn-pl-select" aria-pressed="false" aria-controls="playlist-tracks-container"><svg class="action-glyph" aria-hidden="true"><use href="#icon-select"/></svg><span>선택</span></button>
         </div>
 
-        <div class="track-list" id="playlist-tracks-container"></div>
+        <div class="detail-track-region">
+          <div class="track-list" id="playlist-tracks-container"></div>
+        </div>
       </section>
       <!-- 5. Artist Detail View -->
       <section id="view-artist-detail" class="view collection-detail collection-detail--artist">
@@ -185,6 +245,7 @@
         <div class="playlist-detail-header">
           <div class="playlist-meta-info">
             <div class="track-title-viewport"><h2 class="marquee-content" id="artist-detail-title">아티스트</h2></div>
+            <p id="artist-detail-description" hidden></p>
             <p id="artist-detail-sub">0곡</p>
           </div>
           <div class="playlist-action-btns">
@@ -196,7 +257,9 @@
             </button>
           </div>
         </div>
-        <div class="track-list" id="artist-tracks-container"></div>
+        <div class="detail-track-region">
+          <div class="track-list" id="artist-tracks-container"></div>
+        </div>
       </section>
 
       <!-- Album Detail View -->
@@ -208,6 +271,7 @@
           <div class="playlist-meta-info">
             <div class="track-title-viewport"><h2 class="marquee-content" id="album-detail-title">앨범</h2></div>
             <div class="album-artist-row"><span id="album-artist-avatar" aria-hidden="true"></span><span id="album-detail-artist"></span></div>
+            <p id="album-description" hidden></p>
             <p id="album-release-info" hidden></p>
           </div>
           <div class="playlist-action-btns">
@@ -217,34 +281,16 @@
             <span class="detail-play-slot" aria-hidden="true"></span>
           </div>
         </div>
-        <div class="track-list" id="album-tracks-container"></div>
-        <p class="album-track-summary" id="album-track-summary"></p>
-        <section class="section-block album-related" id="album-related" aria-labelledby="album-related-title" hidden>
-          <div class="section-header"><h3 id="album-related-title"></h3></div>
-          <div class="horizontal-scroll" id="album-related-list"></div>
-        </section>
-      </section>
-
-      <!-- 7. Folder Detail View -->
-      <section id="view-folder-detail" class="view">
-        <button class="btn-back clickable" id="btn-folder-back" aria-label="뒤로가기">
-          <span class="material-symbols-rounded" aria-hidden="true">arrow_back</span>
-        </button>
-        <div class="playlist-detail-header">
-          <div class="playlist-cover-large">
-            <span class="material-symbols-rounded">folder</span>
-          </div>
-          <div class="playlist-meta-info">
-            <div class="track-title-viewport"><h2 class="marquee-content" id="folder-detail-title">폴더</h2></div>
-            <p id="folder-detail-sub">0곡</p>
-          </div>
-          <div class="playlist-action-btns">
-            <button class="btn-primary-play btn-primary-play-labeled clickable" id="btn-play-folder">
-              <span class="material-symbols-rounded">play_arrow</span> 전체 재생
-            </button>
+        <div class="detail-track-region">
+          <div class="album-track-content">
+          <div class="track-list" id="album-tracks-container"></div>
+          <p class="album-track-summary" id="album-track-summary"></p>
+          <section class="section-block album-related" id="album-related" aria-labelledby="album-related-title" hidden>
+            <div class="section-header"><h3 id="album-related-title"></h3></div>
+            <div class="horizontal-scroll" id="album-related-list"></div>
+          </section>
           </div>
         </div>
-        <div class="track-list" id="folder-tracks-container"></div>
       </section>
 
       <!-- 8. Settings View -->
@@ -269,14 +315,14 @@
               <div class="settings-item clickable" id="btn-import-backup">
                 <div class="settings-item-text">
                   <div class="title">불러오기</div>
-                  <div class="desc">AuraSound 백업 파일의 음악과 플레이리스트를 추가합니다.</div>
+                  <div class="desc">음악과 플레이리스트를 복원합니다. 같은 항목의 편집 정보와 앱 설정은 백업 내용으로 바뀝니다.</div>
                 </div>
                 <span class="material-symbols-rounded">download</span>
               </div>
               <div class="settings-item clickable" id="btn-reset-data">
                 <div class="settings-item-text">
                   <div class="title" style="color:var(--danger-color);">데이터 초기화</div>
-                  <div class="desc">모든 곡, 기록 및 설정 데이터를 즉시 삭제합니다.</div>
+                  <div class="desc">확인 후 앱에 저장된 모든 곡, 기록 및 설정을 삭제합니다.</div>
                 </div>
               </div>
             </div>
@@ -288,7 +334,7 @@
               <div class="settings-item">
                 <div class="settings-item-text">
                   <div class="title">앱 정보</div>
-                  <div class="desc">AuraSound v1.0.4</div>
+                  <div class="desc">AuraSound v1.1.0</div>
                 </div>
               </div>
             </div>
@@ -296,6 +342,12 @@
         </div>
       </section>
     </main>
+    <div id="playlist-selection-actions" role="group" aria-label="선택한 곡 작업" inert>
+      <button type="button" data-action="close" aria-label="선택 닫기">×</button>
+      <button type="button" data-action="playlist">플레이리스트에 추가</button>
+      <button type="button" data-action="queue">재생목록에 추가</button>
+      <button type="button" data-action="remove">삭제</button>
+    </div>
 
   </div>
 
@@ -308,31 +360,32 @@
         <span class="mini-info">
           <span class="track-title-viewport mini-marquee-viewport"><span class="marquee-content"><span class="mini-title" id="mini-title">재생 중인 곡 없음</span><span class="mini-separator" aria-hidden="true">•</span><span class="mini-inline-artist" id="mini-inline-artist"></span></span></span>
           <span class="mini-artist-line" id="mini-artist"></span>
-          <span class="mini-output-label"><span class="material-symbols-rounded" id="mini-output-symbol" aria-hidden="true"></span> <span id="mini-output-name"></span></span>
+          <span class="mini-output-label"><svg id="mini-output-symbol" aria-hidden="true"><use href="#icon-bt"/></svg> <span id="mini-output-name"></span></span>
         </span>
       </button>
       
       <div class="mini-controls">
-        <button type="button" class="btn-icon" id="mini-output" aria-label="이 기기에서 재생" disabled><span class="material-symbols-rounded" aria-hidden="true">devices</span></button>
-        <button class="btn-icon clickable" id="btn-mini-more" aria-label="옵션">
-          <span class="material-symbols-rounded">more_vert</span>
-        </button>
-        <button class="btn-icon clickable" id="btn-mini-play" aria-label="재생/일시정지">
-          <span class="material-symbols-rounded">play_arrow</span>
+        <button type="button" class="btn-icon" id="mini-output" aria-label="오디오 출력 기기" aria-controls="connect-overlay"><svg class="action-glyph" aria-hidden="true"><use href="#icon-output"/></svg></button>
+        <button class="btn-icon clickable save-track" id="btn-mini-save" aria-label="플레이리스트에 추가"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add-circle"/></svg></button>
+        <button class="btn-icon clickable" id="btn-mini-play" aria-label="재생">
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-play"/></svg>
         </button>
       </div>
     </div>
 
-    <!-- Bottom Navigation: Home, Library, Create -->
+    <!-- Navigation -->
     <nav class="bottom-nav" aria-label="주 메뉴">
       <button class="nav-btn clickable active" data-target-view="home" aria-label="홈" aria-current="page">
-        <span class="material-symbols-rounded">home</span><span>홈</span>
+        <svg class="nav-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 9.4 12 2.2l9.5 7.2v12h-6.6V14H9v7.4H2.5Z"/></svg><span>홈</span>
       </button>
-      <button class="nav-btn clickable" data-target-view="library" aria-label="보관함">
-        <span class="material-symbols-rounded">library_music</span><span>보관함</span>
+      <button class="nav-btn clickable" data-target-view="search" aria-label="검색">
+        <svg class="nav-glyph" aria-hidden="true"><use href="#icon-search"/></svg><span>검색</span>
+      </button>
+      <button class="nav-btn clickable" data-target-view="library" aria-label="내 라이브러리">
+        <svg class="nav-glyph" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M3 2.8v18.4M9 2.8v18.4"/><path d="M15 2.8 21 6v15.2h-6Z"/></svg><span>내 라이브러리</span>
       </button>
       <button class="nav-btn clickable" id="btn-nav-create" aria-controls="create-sheet-overlay" aria-expanded="false" aria-label="만들기 메뉴 열기">
-        <span class="material-symbols-rounded create-nav-icon">add</span><span class="create-nav-label">만들기</span>
+        <svg class="header-icon create-nav-icon" aria-hidden="true"><use href="#icon-add"/></svg><span class="create-nav-label">만들기</span>
       </button>
     </nav>
 
@@ -342,12 +395,12 @@
       <div class="player-view-controls">
         <button type="button" class="btn-icon clickable" id="btn-expand-player" aria-label="전체 화면으로 펼치기" aria-pressed="false">
           <svg class="header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2.5" y="3" width="19" height="18" rx="1.5"/>
-            <path d="M16 3v18m-4-13-4 4 4 4"/>
+            <rect x="2.5" y="2.5" width="19" height="19" rx="1.3"/>
+            <path d="M15 3v18M10.5 9l-3 3 3 3"/>
           </svg>
         </button>
         <button class="btn-icon clickable" id="btn-close-full-player" aria-label="닫기">
-          <span class="material-symbols-rounded">keyboard_arrow_down</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-down"/></svg>
         </button>
       </div>
       <div class="full-player-heading" id="full-player-heading">지금 재생 중</div>
@@ -372,10 +425,11 @@
           </div>
           <p id="full-playlist-context" class="playlist-context-text hidden">from 플레이리스트</p>
         </div>
+        <button type="button" class="btn-icon clickable save-track" id="btn-full-save" aria-label="플레이리스트에 추가"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add-circle"/></svg></button>
       </div>
 
       <div class="seek-container">
-        <input type="range" class="clickable" id="full-seek-bar" min="0" max="100" value="0" step="0.1">
+        <input type="range" class="clickable" id="full-seek-bar" aria-label="재생 위치" min="0" max="100" value="0" step="0.1">
         <div class="time-display">
           <span id="time-current">0:00</span>
           <span id="time-duration">0:00</span>
@@ -384,35 +438,59 @@
 
       <div class="player-main-controls">
         <button class="btn-icon clickable" id="btn-shuffle" aria-label="셔플">
-          <span class="material-symbols-rounded">shuffle</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-shuffle"/></svg>
         </button>
         <button class="btn-icon clickable" id="btn-prev" aria-label="이전 곡">
-          <span class="material-symbols-rounded">skip_previous</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-next"/></svg>
         </button>
         <button class="btn-play-large clickable" id="btn-full-play" aria-label="재생/일시정지">
-          <span class="material-symbols-rounded">play_arrow</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-play"/></svg>
         </button>
         <button class="btn-icon clickable" id="btn-next" aria-label="다음 곡">
-          <span class="material-symbols-rounded">skip_next</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-next"/></svg>
         </button>
         <button class="btn-icon clickable" id="btn-repeat" data-repeat-mode="off" aria-label="반복 꺼짐" title="반복 꺼짐">
-          <span class="material-symbols-rounded">repeat</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-repeat"/></svg>
         </button>
       </div>
       <div class="player-sub-controls">
-        <button class="btn-speed-badge clickable" id="btn-speed-toggle">1.0x</button>
-        <div class="volume-slider-wrapper">
-          <span class="material-symbols-rounded volume-icon">volume_down</span>
-          <input type="range" class="clickable" id="volume-bar" min="0" max="100" value="15">
-        </div>
+        <button type="button" class="btn-icon clickable" id="btn-full-output" aria-label="오디오 출력 기기" aria-controls="connect-overlay"><svg class="action-glyph" aria-hidden="true"><use href="#icon-output"/></svg><span id="full-output-name"></span></button>
+        <button type="button" id="btn-full-share" class="btn-icon clickable" aria-label="공유하기"><svg class="action-glyph" aria-hidden="true"><use href="#icon-share"/></svg></button>
         <button class="btn-icon clickable" id="btn-open-queue" aria-label="재생 대기열">
-          <span class="material-symbols-rounded">queue_music</span>
+          <svg class="action-glyph" aria-hidden="true"><use href="#icon-queue"/></svg>
         </button>
       </div>
+      <button type="button" id="full-artist-card">
+        <span class="artist-card-art" aria-hidden="true"></span>
+        <strong>아티스트 상세정보</strong>
+        <span class="artist-card-name"></span>
+      </button>
     </div>
   </div>
   </div>
 
+  <div class="bottom-sheet-overlay" id="connect-overlay">
+    <section class="bottom-sheet connect-sheet" role="dialog" aria-modal="true" aria-labelledby="connect-title">
+      <div class="sheet-handle"></div>
+      <h2 id="connect-title">Connect</h2>
+      <div class="sheet-menu-list connect-list">
+        <div class="connect-active">
+          <div class="connect-info">
+            <strong id="connect-name"></strong>
+            <span id="connect-via"><svg aria-hidden="true"><use href="#icon-bt"/></svg><span></span></span>
+            <div class="connect-song"><span class="connect-wave" aria-hidden="true"><i></i><i></i><i></i></span><span class="track-title-viewport"><span class="marquee-content" id="connect-track"></span></span></div>
+          </div>
+          <svg class="connect-icon" aria-hidden="true"><use href="#icon-phone"/></svg>
+          <div id="connect-volume"><span class="material-symbols-rounded">volume_down</span><input type="range" min="0" max="100" aria-label="재생 음량"><span class="material-symbols-rounded">volume_up</span></div>
+        </div>
+        <label class="volume-slider-wrapper"><span class="material-symbols-rounded volume-icon">volume_down</span><input type="range" class="clickable" id="volume-bar" aria-label="앱 음량" min="0" max="100" value="15"></label>
+        <div id="connect-routes"></div>
+        <button id="connect-system" type="button" hidden>다른 출력 기기 선택</button>
+        <p id="connect-status" role="status"></p>
+      </div>
+      <button id="connect-bluetooth" type="button" hidden><svg aria-hidden="true"><use href="#icon-bt"/></svg><span>Bluetooth 기기 찾기</span></button>
+    </section>
+  </div>
   <div class="bottom-sheet-overlay create-sheet-overlay" id="create-sheet-overlay">
     <div class="bottom-sheet create-sheet" role="dialog" aria-modal="true" aria-label="만들기 메뉴">
       <div class="create-sheet-options">
@@ -455,13 +533,14 @@
   <div class="profile-drawer-overlay" id="profile-drawer-overlay">
     <aside class="profile-drawer" role="dialog" aria-modal="true" aria-labelledby="profile-drawer-title">
       <div class="profile-drawer-top">
-        <div class="profile-avatar-large"><span class="material-symbols-rounded" aria-hidden="true">person</span></div>
+        <div class="profile-avatar-large account-initial">나</div>
         <div class="profile-drawer-title" id="profile-drawer-title">프로필</div>
         <button type="button" class="btn-icon clickable profile-drawer-close" id="btn-close-profile-drawer" aria-label="프로필 메뉴 닫기">
           <span class="material-symbols-rounded" aria-hidden="true">close</span>
         </button>
       </div>
       <div class="profile-drawer-menu">
+        <button type="button" class="profile-drawer-item clickable" id="btn-profile-name"><span class="material-symbols-rounded">edit</span><span>표시 이름 변경</span></button>
         <button type="button" class="profile-drawer-item clickable" id="btn-profile-settings">
           <span class="material-symbols-rounded" aria-hidden="true">settings</span><span>설정</span>
         </button>
@@ -480,12 +559,12 @@
     </div>
   </div>
   
-  <!-- Playlist Sort Menu Bottom Sheet -->
+  <!-- Collection track sorting -->
   <div class="bottom-sheet-overlay" id="pl-sort-sheet-overlay">
     <div class="bottom-sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-header">
-        <h3>플레이리스트 내 정렬</h3>
+        <h3>정렬 기준</h3>
       </div>
       <div class="sheet-menu-list" id="pl-sort-menu-items"></div>
     </div>
@@ -518,10 +597,12 @@
         </div>
       </div>
       <div class="sheet-menu-list" id="pl-sheet-menu-items">
-        <div class="sheet-menu-item clickable" id="btn-pl-edit-name"><span class="material-symbols-rounded">edit</span><span>정보 편집하기</span></div>
-        <div class="sheet-menu-item clickable" id="btn-pl-edit-order"><span class="material-symbols-rounded">format_list_numbered</span><span>순서 편집하기</span></div>
-        <div class="sheet-menu-item clickable" id="btn-pl-add-music"><span class="material-symbols-rounded">add</span><span>이 플레이리스트에 추가하기</span></div>
-        <div class="sheet-menu-item clickable destructive-menu-item" id="btn-pl-delete"><span class="material-symbols-rounded">delete</span><span>플레이리스트 삭제하기</span></div>
+        <button type="button" class="sheet-menu-item clickable" id="btn-pl-add-music"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add-circle"/></svg><span>이 플레이리스트에 추가</span></button>
+        <button type="button" class="sheet-menu-item clickable" id="btn-pl-edit-order"><svg class="action-glyph" aria-hidden="true"><use href="#icon-reorder"/></svg><span>플레이리스트 편집</span></button>
+        <button type="button" class="sheet-menu-item clickable" id="btn-pl-edit-name"><svg class="action-glyph" aria-hidden="true"><use href="#icon-edit"/></svg><span>이름 및 세부정보</span></button>
+        <button type="button" class="sheet-menu-item clickable" id="btn-pl-cover"><svg class="action-glyph" aria-hidden="true"><use href="#icon-cover"/></svg><span>커버 이미지 변경</span></button>
+        <button type="button" class="sheet-menu-item clickable destructive-menu-item" id="btn-pl-delete"><svg class="action-glyph" aria-hidden="true"><use href="#icon-delete"/></svg><span>플레이리스트 삭제하기</span></button>
+        <button type="button" class="sheet-menu-item clickable" id="btn-pl-queue"><svg class="action-glyph" aria-hidden="true"><use href="#icon-enqueue"/></svg><span>재생목록에 추가</span></button>
       </div>
     </div>
   </div>
@@ -555,33 +636,163 @@
     </div>
   </div>
 
-  <!-- Artist Sort Menu Bottom Sheet -->
-  <div class="bottom-sheet-overlay" id="artist-sort-sheet-overlay">
-    <div class="bottom-sheet">
+  <!-- Playlist picker -->
+  <div class="bottom-sheet-overlay" id="playlist-picker-overlay">
+    <section class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="picker-heading">
       <div class="sheet-handle"></div>
-      <div class="sheet-header"><h3>아티스트 내 정렬</h3></div>
-      <div class="sheet-menu-list" id="artist-sort-menu-items"></div>
-    </div>
-  </div>
-
-  <!-- Queue Sheet -->
-  <div class="bottom-sheet-overlay" id="queue-sheet-overlay">
-    <div class="bottom-sheet queue-sheet">
-      <div class="sheet-handle"></div>
-      <div class="queue-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
-        <div>
-            <h3 style="margin-bottom:4px;">재생목록</h3>
-        </div>
-        <button class="btn-text clickable" id="btn-clear-queue">전체 비우기</button>
+      <div class="picker-actions">
+        <button type="button" data-action="cancel">취소</button>
+        <button type="button" data-action="done">완료</button>
       </div>
-      <div class="queue-list track-list" id="queue-list-container" style="flex:1; overflow-y:auto; padding-bottom: 20px;"></div>
-    </div>
+      <div class="picker-heading">
+        <h2 id="picker-heading">저장 위치</h2>
+        <button type="button" data-action="new">새 플레이리스트</button>
+      </div>
+      <div class="sheet-menu-list">
+        <div id="picker-playlists"></div>
+        <button type="button" class="picker-row" data-action="new">
+          <span class="picker-art"><svg aria-hidden="true"><use href="#icon-add"/></svg></span>
+          새 플레이리스트
+        </button>
+      </div>
+      <footer>
+        <p role="alert"></p>
+        <button type="button" data-action="done">완료</button>
+      </footer>
+    </section>
   </div>
 
-  <!-- Universal Modal -->
+  <dialog id="collection-name-dialog" aria-labelledby="name-heading">
+    <form>
+      <h2 id="name-heading"></h2>
+      <input type="text" aria-labelledby="name-heading" enterkeyhint="done" autocomplete="off" autofocus>
+      <p role="alert"></p>
+      <div>
+        <button type="button">취소</button>
+        <button type="submit">만들기</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="bottom-sheet-overlay" id="queue-sheet-overlay">
+    <div class="bottom-sheet queue-sheet" role="dialog" aria-modal="true" aria-labelledby="queue-heading">
+      <div class="sheet-handle"></div>
+      <header class="queue-header"><h3 id="queue-heading">재생목록<span class="queue-edit-title" aria-hidden="true"> 수정</span><sup id="queue-selection-count" aria-live="polite"></sup></h3><button id="queue-edit" type="button">수정</button></header>
+      <div class="queue-context"><div class="queue-context-inner"><div><b id="queue-source"></b> 재생 중</div><div id="queue-output" hidden><svg class="action-glyph" aria-hidden="true"><use href="#icon-headset"/></svg><span></span></div></div></div>
+      <div class="queue-list" id="queue-list-container"></div>
+      <footer class="queue-footer">
+        <div class="queue-modes">
+          <button id="queue-shuffle"><svg class="action-glyph" aria-hidden="true"><use href="#icon-shuffle"/></svg>셔플</button>
+          <button id="queue-repeat"><svg class="action-glyph" aria-hidden="true"><use href="#icon-repeat"/></svg><span>반복</span></button>
+          <button id="queue-timer"><svg class="action-glyph" aria-hidden="true"><use href="#icon-timer"/></svg><span>타이머</span></button>
+        </div>
+        <div class="queue-edit-actions" inert><button id="queue-clear-selection" aria-label="선택 해제" disabled><svg aria-hidden="true"><use href="#icon-cross"/></svg></button><button id="queue-move" disabled>위로 이동</button><button id="queue-delete" disabled>삭제</button></div>
+      </footer>
+    </div>
+  </div>
+  <div class="bottom-sheet-overlay" id="queue-timer-overlay">
+    <div class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="queue-timer-title"><div class="sheet-handle"></div><h3 class="sheet-header" id="queue-timer-title">수면 타이머</h3><div class="sheet-menu-list" id="queue-timer-options"></div></div>
+  </div>
+
+  <dialog class="modal-overlay collection-cover-editor" id="collection-cover-editor" aria-label="커버 편집">
+    <header class="collection-cover-header">
+      <button type="button" class="btn-icon clickable" data-cover-action="back" aria-label="뒤로가기" autofocus>
+        <span class="material-symbols-rounded" aria-hidden="true">arrow_back</span>
+      </button>
+    </header>
+    <div class="collection-cover-content">
+      <div class="collection-cover-preview" aria-hidden="true"></div>
+      <div class="collection-cover-crop" hidden>
+        <canvas class="cover-crop-canvas" width="640" height="640" tabindex="0" aria-label="커버 사진 조절. 두 손가락 또는 더하기와 빼기 키로 확대·축소"></canvas>
+      </div>
+      <button type="button" class="btn-primary-action clickable" data-cover-action="change">커버 이미지 변경</button>
+      <button type="button" class="btn-primary-action clickable" data-cover-action="apply" hidden>사진 사용하기</button>
+      <p class="collection-cover-status" role="status" hidden></p>
+    </div>
+    <div class="collection-cover-menu-layer" inert>
+      <button type="button" class="collection-cover-menu-backdrop" data-cover-action="dismiss" aria-label="이미지 변경 메뉴 닫기"></button>
+      <section class="collection-cover-menu" aria-labelledby="collection-cover-menu-title">
+        <h3 id="collection-cover-menu-title">이미지 변경</h3>
+        <button type="button" class="clickable" data-cover-action="camera">사진 촬영하기</button>
+        <button type="button" class="clickable" data-cover-action="gallery">사진 선택하기</button>
+        <button type="button" class="clickable destructive-menu-item" data-cover-action="remove" hidden>사진 삭제</button>
+      </section>
+    </div>
+    <input type="file" accept="image/*" data-cover-file="gallery" hidden>
+    <input type="file" accept="image/*" capture="environment" data-cover-file="camera" hidden>
+  </dialog>
+
+  <dialog id="playlist-workspace" aria-labelledby="workspace-title">
+    <header>
+      <button type="button" data-work="back" aria-label="뒤로가기"><svg class="action-glyph" aria-hidden="true"><use href="#icon-back"/></svg></button>
+      <h2 id="workspace-title" aria-live="polite"></h2>
+      <div class="workspace-history" hidden>
+        <button type="button" data-work="undo" aria-label="실행 취소"><svg class="action-glyph" aria-hidden="true"><use href="#icon-undo"/></svg></button>
+        <button type="button" data-work="redo" aria-label="다시 실행"><svg class="action-glyph" aria-hidden="true"><use href="#icon-undo"/></svg></button>
+      </div>
+      <button type="button" data-work="save">저장</button>
+    </header>
+    <div class="workspace-body"><div class="workspace-tabs" aria-label="곡 필터"><button type="button" data-work="songs">곡</button><button type="button" data-work="recent">최근 재생한 항목</button></div>
+      <div class="workspace-list"></div><p class="workspace-empty empty-state" hidden></p>
+    </div>
+    <p class="workspace-status" role="status" hidden></p>
+    <footer><label class="workspace-search"><svg class="action-glyph" aria-hidden="true"><use href="#icon-search"/></svg><input type="search" aria-label="곡 또는 아티스트 검색" placeholder="무엇을 추가하시겠어요?"></label>
+      <div class="workspace-actions">
+        <div data-stage="edit"><button type="button" data-work="select">선택</button></div>
+        <div data-stage="selection" hidden>
+          <button type="button" data-work="cancel-selection" aria-label="선택 취소"><svg class="action-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+          <button type="button" data-work="move">이동</button>
+          <button type="button" data-work="remove-selected">삭제</button>
+        </div>
+        <div data-stage="move" hidden>
+          <button type="button" data-work="move-back" aria-label="선택 메뉴로 돌아가기"><svg class="action-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 2 6 12l10 10"/></svg></button>
+          <button type="button" data-work="move-up">맨 위로</button>
+          <button type="button" data-work="move-down">맨 아래로</button>
+        </div>
+      </div>
+    </footer>
+  </dialog>
+
+  <dialog id="action-confirmation" role="alertdialog" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
+    <section>
+      <h2 id="confirmation-title"></h2>
+      <p id="confirmation-message"></p>
+      <p role="alert"></p>
+      <footer>
+        <button type="button" data-confirm="cancel" autofocus>취소</button>
+        <button type="button" data-confirm="accept"></button>
+      </footer>
+    </section>
+  </dialog>
+
+  <dialog id="discard-edits" aria-labelledby="discard-title" aria-describedby="discard-message">
+    <div class="discard-card">
+      <h2 id="discard-title">변경내용을 취소하시겠어요?</h2>
+      <p id="discard-message">지금 돌아가면 수정 내용이 저장되지 않습니다.</p>
+      <button type="button" data-discard="continue" autofocus>계속 편집하기</button>
+      <button type="button" data-discard="discard">삭제</button>
+    </div>
+  </dialog>
+
+  <dialog id="collection-details" aria-labelledby="details-title">
+    <form class="details-panel">
+      <header><button type="button" data-details="cancel">취소</button><h2 id="details-title">이름 및 세부 정보</h2><button type="submit" data-details="save" disabled>저장</button></header>
+      <div class="details-content">
+        <div class="details-fields">
+          <button type="button" class="details-cover" aria-label="커버 이미지 변경"><span class="details-art"></span><span class="details-pencil"><svg class="action-glyph" aria-hidden="true"><use href="#icon-edit"/></svg></span></button>
+          <div><input name="name" aria-label="이름" required placeholder="이름"><textarea name="description" aria-label="설명" placeholder="설명 추가하기"></textarea></div>
+        </div>
+        <div class="details-extra"></div>
+        <button type="button" data-details="delete" hidden><svg class="action-glyph" aria-hidden="true"><use href="#icon-delete"/></svg><span></span></button>
+        <p class="details-error" role="alert" hidden></p>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Music import -->
   <div class="modal-overlay" id="modal-overlay">
     <div class="modal-dialog">
-      <h3 id="modal-title">알림</h3>
+      <h3 id="modal-title">음악 추가</h3>
       <div id="modal-body"></div>
       <div class="modal-footer">
         <button class="btn-secondary clickable" id="btn-modal-cancel">취소</button>

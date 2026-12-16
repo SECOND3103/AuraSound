@@ -47,6 +47,8 @@ function loadApp(overrides = {}) {
   vm.runInContext(read('www/js/utils.js').replace(/export function /g, 'function '), context);
   const source = overrides.source || read('www/js/app.js');
   vm.runInContext(source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];$/gm, '') + '\nglobalThis.App = App;', context);
+  const browse = read('www/js/browse.js').replace(/^import .*;$/gm, '').replaceAll('export function ', 'function ');
+  vm.runInContext(`(() => { ${browse}\nglobalThis.browseItems = browseItems; })();`, context);
   const app = new context.App();
   window.app = app;
   return {
@@ -70,6 +72,87 @@ test('playlist lookup preserves order, duplicates, missing IDs and refreshed met
   assert.equal(app.getTrackById('b'), undefined);
   app.state.tracks = [];
   assert.equal(app.getTrackById('a'), undefined);
+});
+
+test('both players reflect committed playlist membership even when the playback context is stale', async () => {
+  const buttons = Array.from({ length: 2 }, () => ({
+    setAttribute(key, value) { this[key] = value; },
+    querySelector() { return this; }
+  }));
+  const { app } = loadApp({ document: { querySelectorAll: selector => selector === '.save-track' ? buttons : [] } });
+  const first = { id: 'a', trackIds: ['song'] };
+  const second = { id: 'b', trackIds: ['song', 'other'] };
+  app.state.playlists = [first, second];
+  app.state.currentTrackId = 'song';
+  app.state.playbackContext = { ...first, type: 'playlist' };
+  app.storage.savePlaylist = async () => {};
+  function expectSaved(saved) {
+    for (const button of buttons) {
+      assert.equal(button['aria-pressed'], String(saved));
+      assert.equal(button.href, saved ? '#icon-saved' : '#icon-add-circle');
+    }
+  }
+  app.updateTrackSaveButtons();
+  expectSaved(true);
+  await app.savePlaylistTracks(first, []);
+  expectSaved(true);
+  await app.savePlaylistTracks(second, ['other']);
+  expectSaved(false);
+  app.storage.savePlaylist = async () => { throw new Error('storage failed'); };
+  await assert.rejects(app.savePlaylistTracks(first, ['song']), /storage failed/);
+  expectSaved(false);
+  app.updateTrackSaveButtons('other');
+  expectSaved(true);
+});
+
+test('playlist covers follow song order, skip duplicate artwork, and respect explicit positions and full images', () => {
+  const { app } = loadApp();
+  app.state.tracks = [
+    { id: '1', album: 'One', artworkData: 'red' },
+    { id: '2', album: 'One', artworkData: 'red' },
+    { id: '3', album: 'Two', artworkData: 'green' },
+    { id: '4', album: 'Three', artworkData: 'blue' },
+    { id: '5', album: 'Four', artworkData: 'yellow' },
+    { id: '6', album: 'Five', artworkData: 'purple' }
+  ];
+  const playlist = { trackIds: ['missing', '2', '1', '3', '4', '5', '6'] };
+  const sources = item => [...app.playlistCoverMarkup(item).matchAll(/src="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(sources(playlist), ['red', 'green', 'blue', 'yellow']);
+  assert.deepEqual(sources({ ...playlist, trackIds: ['5', '4', '3', '1'] }), ['yellow', 'blue', 'green', 'red']);
+  assert.deepEqual(sources({ trackIds: ['3', '4'] }), ['green']);
+  assert.match(app.playlistCoverMarkup({ trackIds: [] }), /queue_music/);
+  assert.deepEqual(sources({ ...playlist, coverTiles: ['', 'custom', '', 'other'] }), ['red', 'custom', 'blue', 'other']);
+  assert.deepEqual(sources({ trackIds: [], coverTiles: ['', '', 'custom', ''] }), ['custom']);
+  assert.deepEqual(sources({ ...playlist, coverTiles: ['custom'], coverData: 'full' }), ['full']);
+});
+
+test('playlist artwork only fades after reaching its minimum size', () => {
+  const { app } = loadApp();
+  const properties = new Map();
+  const style = { setProperty: (name, value) => properties.set(name, value) };
+  let heroTop = 0;
+  const rect = { top: 0, bottom: 60, height: 60, right: 0 };
+  const box = { getBoundingClientRect: () => rect };
+  app._collectionDetail = {
+    view: { style },
+    navigation: { ...box, style, classList: { add() {} } },
+    actions: box, more: {}, playAnchor: box,
+    cover: { getBoundingClientRect: () => ({ top: heroTop }) },
+    artwork: { offsetHeight: 200 },
+    title: { firstElementChild: box },
+    searchAboveCover: {}
+  };
+  const scroll = offset => {
+    heroTop = -offset;
+    app.updateCollectionDetailScroll();
+    return ['--playlist-cover-scale', '--detail-cover-progress']
+      .map(name => Math.round(Number(properties.get(name)) * 100) / 100);
+  };
+  assert.deepEqual(scroll(64), [.68, 0]);
+  assert.deepEqual(scroll(128), [.36, 0]);
+  assert.deepEqual(scroll(164), [.36, .5]);
+  assert.deepEqual(scroll(200), [.36, 1]);
+  assert.deepEqual(scroll(0), [1, 0]);
 });
 
 test('home playback indicator follows the active collection when a queued song has a different artist', () => {
@@ -129,8 +212,245 @@ test('detail track highlights follow both the song and its playback source', () 
   assert.deepEqual(highlight('song', 'artist', 'source'), [true, false]);
 });
 
+test('collection waves in search match the playback source and pause with it', () => {
+  const { app } = loadApp();
+  const flags = {};
+  const row = { dataset: {}, classList: { toggle(key, value) { flags[key] = value; } } };
+  app.state.currentTrackId = 'song';
+  for (const type of ['playlist', 'album', 'artist']) {
+    app.state.playbackContext = { type, id: 'source' };
+    app.state.isPlaying = true;
+    row.dataset = { contextType: type, contextId: 'source' };
+    app.updateTrackRowHighlight(row);
+    assert.deepEqual(flags, { playing: true, 'wave-running': true });
+    app.state.isPlaying = false;
+    app.updateTrackRowHighlight(row);
+    assert.deepEqual(flags, { playing: true, 'wave-running': false });
+    app.state.isPlaying = true;
+    row.dataset.contextId = 'different';
+    app.updateTrackRowHighlight(row);
+    assert.deepEqual(flags, { playing: false, 'wave-running': false });
+  }
+});
+
+test('empty library filters use list layout without resetting the grid preference', () => {
+  const classes = new Set();
+  const list = { classList: { toggle(key, on) { if (on) classes.add(key); else classes.delete(key); } } };
+  const { app } = loadApp({ document: { getElementById: id => id === 'library-list' ? list : {} } });
+  app.browse = { library() {} };
+  app.state.activeViewMode = 'grid';
+  for (const filter of ['all', 'playlists', 'albums', 'artists']) {
+    app.state.activeFilter = filter;
+    app.renderLibrary();
+    assert.equal(classes.has('grid-view'), false);
+    assert.equal(app.state.activeViewMode, 'grid');
+  }
+  app.state.tracks = [{ id: 'a', title: 'Song', artist: 'Singer' }];
+  app.readCollectionPreference('libraryMembers', ['artist:Singer']);
+  app.renderLibrary();
+  assert.equal(classes.has('grid-view'), true);
+  app.renderLibrary('missing');
+  assert.equal(classes.has('grid-view'), false);
+  app.renderLibrary('');
+  assert.equal(classes.has('grid-view'), true);
+});
+
+test('search waves follow the current song even when it started from another collection', () => {
+  const { app } = loadApp();
+  const flags = {};
+  const row = { dataset: { contextType: 'search', id: 'song' },
+    classList: { toggle(key, value) { flags[key] = value; } } };
+  app.state.currentTrackId = 'song';
+  for (const type of ['playlist', 'album', 'artist', 'search']) {
+    app.state.playbackContext = { type, id: 'source' };
+    app.state.isPlaying = true;
+    app.updateTrackRowHighlight(row);
+    assert.deepEqual(flags, { playing: true, 'wave-running': true });
+    app.state.isPlaying = false;
+    app.updateTrackRowHighlight(row);
+    assert.deepEqual(flags, { playing: true, 'wave-running': false });
+  }
+  app.state.isPlaying = true;
+  app.state.currentTrackId = 'other';
+  app.updateTrackRowHighlight(row);
+  assert.deepEqual(flags, { playing: false, 'wave-running': false });
+});
+
+test('reselecting a song from playlist or search restarts it while queue sync retains the position', async () => {
+  const { app } = loadApp();
+  const song = { id: 'song', title: 'Song', filePath: 'Music/song.mp3' };
+  const list = { type: 'playlist', id: 'pl', name: 'List', trackIds: ['song'] };
+  app.state.tracks = [song];
+  app.state.playlists = [list];
+  app.storage.saveStateEntries = app.storage.saveTrack = app.storage.savePlaylist = async () => {};
+  app.player.play = app.updatePlayerUI = app.updateMediaSession = app.renderHome = () => {};
+  const messages = [];
+  app.sendNativeMessage = (type, payload) => { if (type === 'queue') messages.push(payload); };
+  for (const source of [list, { type: 'search' }, list]) {
+    await app.playTrack(song, [song], 0, source);
+    assert.equal(app.state.playbackContext.type, source.type);
+    assert.equal(messages.at(-1).restart, true);
+    assert.equal(messages.at(-1).position, 0);
+    app.state.currentPlaybackPosition = 42;
+    app.syncNativeQueue();
+    assert.equal(messages.at(-1).restart, false);
+    assert.equal(messages.at(-1).position, 42);
+  }
+});
+
+function queueFixture() {
+  const { app, window } = loadApp();
+  const values = new Map();
+  const tracks = ['A', 'B', 'C'].map(id => ({ id, title: id, filePath: id, duration: 200 }));
+  Object.assign(app.state, { tracks, currentTrackId: 'A', queue: tracks.slice(), queueIndex: 0,
+    playbackContext: { type: 'playlist', id: 'pl', name: 'List' }, currentPlaybackPosition: 42 });
+  app.storage.saveStateEntries = async entries => {
+    for (const { key, value } of entries) values.set(key, structuredClone(value));
+  };
+  app.shuffleTracks = items => items.reverse();
+  app.updatePlaybackModes = app.updatePlayerUI = app.updateMediaSession = app.renderHome = () => {};
+  app.player.play = app.recordTrackPlay = () => {};
+  const messages = [];
+  app.sendNativeMessage = (type, payload) => { if (type === 'queue') messages.push(payload); };
+  return { app, window, tracks, values, messages, ids: () => app.state.queue.map(t => t.id).join('') };
+}
+
+test('adding the same playlist twice survives shuffle without grouping duplicate songs', async () => {
+  const { app, tracks, ids, messages } = queueFixture();
+  await app.appendToQueue(tracks);
+  await app.toggleShuffle();
+  assert.equal(ids(), 'ACBACB');
+  await app.toggleShuffle();
+  assert.equal(ids(), 'ABCABC');
+  assert.equal(app.state.queueIndex, 0);
+  assert.equal(messages.at(-1).position, 42);
+  assert.equal(messages.at(-1).restart, false);
+  assert.equal(messages.at(-1).items.map(item => item.trackId).join(''), 'ABCABC');
+});
+
+test('unshuffle keeps the exact repeated song already played and appends new occurrences last', async () => {
+  const { app, tracks, ids, window, messages } = queueFixture();
+  await app.appendToQueue(tracks);
+  await app.toggleShuffle(); // A C B A C B, with the second C next
+  window.__auraSoundNativeAction('nativeTransition', 'C', 1);
+  await app.appendToQueue([tracks[1], tracks[0]]);
+  await app.toggleShuffle();
+  assert.equal(ids(), 'ACBCABBA');
+  assert.equal(app.state.queueIndex, 1);
+  assert.equal(messages.at(-1).index, 1);
+  assert.equal(app.state.currentTrackId, 'C');
+});
+
+test('moving and removing one repeated slot in shuffle survives saving and restoring', async () => {
+  const { app, tracks, ids, values } = queueFixture();
+  await app.appendToQueue(tracks);
+  await app.toggleShuffle(); // positions 0,5,4,3,2,1
+  await app.editUpcomingQueue([3, 1, 4, 5]); // remove second B and move second A
+  assert.equal(ids(), 'AACCB');
+  assert.deepEqual(values.get('shufflePositions'), [0, 3, 4, 2, 1]);
+  const restored = queueFixture();
+  await restored.app.restorePlayback(new Map([...values, ['lastTrackId', 'A'], ['lastPlaybackPosition', 19]]));
+  assert.equal(restored.ids(), 'AACCB');
+  await restored.app.toggleShuffle();
+  assert.equal(restored.ids(), 'ABCAC');
+  assert.equal(restored.messages.at(-1).position, 19);
+  assert.equal(restored.values.get('shufflePositions'), null);
+  assert.equal(restored.values.get('shuffleSource'), null);
+});
+
+test('legacy shuffled queues consume one original slot per occurrence without losing appended songs', async () => {
+  const { app, ids } = queueFixture();
+  await app.restorePlayback(new Map([
+    ['queue', Array.from('ACBACBCA')], ['queueIndex', 0], ['lastTrackId', 'A'],
+    ['isShuffle', true], ['shuffleSource', Array.from('ABCABC')]
+  ]));
+  await app.toggleShuffle();
+  assert.equal(ids(), 'ABCABCCA');
+});
+
+test('shuffle from a specific repeated occurrence and switching to a new search queue reset the source', async () => {
+  const { app, tracks, ids } = queueFixture();
+  const list = tracks.concat(tracks);
+  await app.playTrack(tracks[1], list, 4, null, true);
+  assert.equal(ids(), 'BCACBA');
+  await app.toggleShuffle();
+  assert.equal(ids(), 'BABCAC');
+  await app.toggleShuffle();
+  await app.playTrack(tracks[2], [], 0, { type: 'search' });
+  await app.appendToQueue(tracks);
+  await app.toggleShuffle();
+  assert.equal(ids(), 'CABC');
+  assert.equal(app.state.playbackContext.type, 'search');
+});
+
+test('queue changes do not mutate a source list and failed shuffle requests leave it usable', async () => {
+  const { app, tracks, ids } = queueFixture();
+  await app.playTrack(tracks[0], tracks);
+  await app.appendToQueue(tracks);
+  assert.equal(tracks.length, 3);
+  app.player.loadTrack = async () => false;
+  await app.playShuffled([tracks[1]], null);
+  assert.equal(app.state.isShuffle, false);
+  assert.equal(app.state.currentTrackId, 'A');
+  assert.equal(ids(), 'ABCABC');
+});
+
+test('a late play request cannot replace the latest queue or count an echoed transition twice', async () => {
+  const { app, tracks, window, ids } = queueFixture();
+  let resolve;
+  const loading = new Promise(done => { resolve = done; });
+  app.player.loadTrack = track => track.id === 'B' ? loading : Promise.resolve(true);
+  const counted = [];
+  app.recordTrackPlay = t => counted.push(t.id);
+  const first = app.playTrack(tracks[1], tracks, 1);
+  await app.playTrack(tracks[2], tracks.concat(tracks), 5);
+  resolve(true);
+  await first;
+  window.__auraSoundNativeAction('nativeTransition', 'C', 5);
+  assert.equal(ids(), 'ABCABC');
+  assert.equal(app.state.queueIndex, 5);
+  assert.deepEqual(counted, ['C']);
+  window.__auraSoundNativeAction('nativeTransition', 'C', 2);
+  assert.equal(app.state.queueIndex, 2);
+  assert.deepEqual(counted, ['C', 'C']);
+});
+
+test('shuffle round trips every cursor position with identical references, adjacent duplicates and singletons', async () => {
+  const { app, tracks, ids } = queueFixture();
+  for (const sequence of ['A', 'AA', 'AAAAA', 'ABCABC', 'ABACCBBAAC', 'ABCCBAABC']) {
+    const queue = Array.from(sequence, id => tracks.find(t => t.id === id));
+    for (let index = 0; index < queue.length; index++) {
+      Object.assign(app.state, { queue, currentTrackId: queue[index].id, queueIndex: index });
+      for (let cycle = 0; cycle < 3; cycle++) {
+        await app.toggleShuffle();
+        assert.equal(ids().slice(0, index + 1), sequence.slice(0, index + 1));
+        await app.toggleShuffle();
+        assert.equal(ids(), sequence);
+        assert.equal(app.state.queueIndex, index);
+      }
+    }
+  }
+});
+
+test('library deletion while shuffled removes all deleted slots but retains the order of remaining duplicates', async () => {
+  const { app, values, tracks, ids } = queueFixture();
+  app.storage.removeTracks = async (_removed, _lists, entries) => app.storage.saveStateEntries(entries);
+  app.refreshTrackViews = app.updateSettingsUI = () => {};
+  await app.appendToQueue(tracks);
+  app.state.queueIndex = 1;
+  app.state.currentTrackId = 'B';
+  await app.toggleShuffle();
+  await app.commitTrackRemoval(new Set(['A']));
+  assert.equal(app.state.queueIndex, 0);
+  assert.equal(ids(), 'BCBC');
+  assert.deepEqual(values.get('shufflePositions'), [0, 3, 2, 1]);
+  await app.toggleShuffle();
+  assert.equal(ids(), 'BCBC');
+});
+
 test('startup restores false/zero settings, queue order and the latest native position', async () => {
-  const volumeInput = {};
+  const volumeStyle = new Map();
+  const volumeInput = { style: { setProperty: (name, value) => volumeStyle.set(name, value) } };
   const { app, window } = loadApp({ document: { getElementById: () => volumeInput } });
   const track = { id: 'a', filePath: 'Music/a.mp3', title: 'A', duration: 60 };
   const queue = [{ id: 'b' }, track];
@@ -158,6 +478,7 @@ test('startup restores false/zero settings, queue order and the latest native po
   await app.init();
   assert.equal(stateReads, 1);
   assert.equal(volumeInput.value, 0);
+  assert.equal(volumeStyle.get('--volume-progress'), '0%');
   assert.equal(app.state.isShuffle, false);
   assert.equal(app.state.repeatMode, 'one');
   assert.equal(app.state.activeViewMode, 'grid');
@@ -167,6 +488,75 @@ test('startup restores false/zero settings, queue order and the latest native po
   const nativeQueue = messages.find(message => message.type === 'queue').payload;
   assert.deepEqual(Array.from(nativeQueue.items, item => item.trackId), ['b', 'a']);
   assert.equal(nativeQueue.index, 1);
+});
+
+test('native queues share identical artwork per message and keep legacy payloads inline', () => {
+  const { app, window } = loadApp();
+  const a = { id: 'a', artist: 'Artist', album: 'First', artworkData: 'red' };
+  const b = { id: 'b', artist: 'Artist', album: 'First', artworkData: 'green' };
+  const c = { id: 'c', coverFollowsAlbum: false, customCoverData: 'blue' };
+  const d = { id: 'd' };
+  Object.assign(app.state, {
+    tracks: [a, b, c, d], queue: [a, c, b, d, c, a], currentTrackId: 'a', queueIndex: 5
+  });
+  let message;
+  const receive = json => { message = JSON.parse(json); };
+  window.AuraSoundNative = { postMessage: receive };
+  app.syncNativeQueue();
+  assert.equal(message.index, 5);
+  assert.deepEqual(message.items.map(item => item.artworkData), ['red', 'blue', undefined, '', undefined, undefined]);
+  assert.deepEqual(message.items.map(item => item.artworkIndex), [undefined, undefined, 0, undefined, 1, 0]);
+  assert.ok(app.state.queue.every(track => !('artworkIndex' in track)));
+  app.state.queue = [b, a];
+  app.syncNativeQueue();
+  assert.equal(message.items[0].artworkData, 'red');
+  assert.equal(message.items[1].artworkIndex, 0);
+
+  delete window.AuraSoundNative;
+  window.Android = { handleMediaEvent: receive };
+  app.syncNativeQueue();
+  assert.deepEqual(message.items.map(item => item.artworkData), ['red', 'red']);
+});
+
+test('album lookup preserves disc, track, manual and custom order after tag changes', () => {
+  const { app, local } = loadApp();
+  const tracks = ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, album: ' Alpha ', artist: 'Artist' }));
+  Object.assign(tracks[0], { discNumber: '2/2', trackNumber: '1' });
+  tracks[1].trackNumber = '10/12';
+  tracks[3].trackNumber = '2/12';
+  app.state.tracks = tracks;
+  const original = JSON.stringify(tracks);
+  const ids = album => Array.from(album.tracks, t => t.id);
+  const first = app.getAlbumForTrack(tracks[0]);
+  assert.deepEqual(ids(first), ['d', 'b', 'c', 'e', 'a']);
+  local.set('auraAlbumTrackOrder', JSON.stringify({ [first.id]: ['c', 'missing', 'a'] }));
+  assert.deepEqual(ids(app.getAlbumById(first.id)), ['c', 'a', 'b', 'd', 'e']);
+  assert.equal(JSON.stringify(tracks), original);
+
+  tracks[0].artist = 'Other';
+  const changed = app.getAlbumForTrack(tracks[0]);
+  assert.notEqual(changed.id, first.id);
+  tracks[0].album = 'Beta';
+  assert.equal(app.getAlbumById(changed.id), null);
+  assert.equal(app.getAlbumForTrack(tracks[0]).name, 'Beta');
+  assert.deepEqual(ids(app.getAlbumById(first.id)), ['c', 'b', 'd', 'e']);
+  app.albumCollections.set(first.id, { name: 'Custom', trackIds: ['e', 'd', 'b'] });
+  assert.deepEqual(ids(app.getAlbumById(first.id)), ['e', 'd', 'b']);
+  app.albumCollections.set(first.id, { deleted: true, trackIds: [] });
+  assert.equal(app.getAlbumById(first.id), null);
+});
+
+test('search keeps exact and prefix matches ahead of newer partial matches and skips hidden artist songs', () => {
+  const { app, context, local } = loadApp();
+  app.state.tracks = ['Other Song', 'Song 10', 'Song 2', 'SONG'].map((title, i) => ({
+    id: String(i), artist: 'Band', title, lastPlayedAt: i === 0 ? 100 : 5, artworkData: String(i)
+  }));
+  const rows = context.browseItems(app, 'tracks', ' song ', true);
+  assert.deepEqual(Array.from(rows, row => row.id), ['3', '2', '1', '0']);
+  local.set('auraArtistHiddenTracks', JSON.stringify({ Band: ['0', '1'] }));
+  const [artist] = context.browseItems(app, 'artists', 'band', true);
+  assert.equal(artist.recent, 5);
+  assert.equal(artist.item.coverData, '2');
 });
 
 test('large playlists index the library once and reuse the index', t => {
@@ -188,17 +578,206 @@ test('large playlists index the library once and reuse the index', t => {
   t.diagnostic('10,000 tracks / 5,000 playlist entries: 10,000 initial indexed reads; no further library scan');
 });
 
+test('search finds local music and library pins take precedence across categories', () => {
+  const { app, context } = loadApp();
+  app.state.tracks = [{ id: '1', title: 'Hello', artist: 'Singer', genre: 'Pop', addedAt: 10 }];
+  app.state.playlists = [{ id: 'p', name: 'Mix', trackIds: ['1'], createdAt: 3 }];
+  app.readCollectionPreference('libraryPins', ['playlist:p']);
+  const items = (...args) => Array.from(context.browseItems(app, ...args), row => row.title);
+  assert.deepEqual(items('all', ''), ['Mix']);
+  assert.deepEqual(items('all', 'hello'), []);
+  assert.deepEqual(items('tracks', ''), []);
+  assert.deepEqual(items('artists', 'singer', true), ['Singer']);
+  app.readCollectionPreference('libraryMembers', ['artist:Singer']);
+  assert.deepEqual(items('all', ''), ['Mix', 'Singer']);
+  app.libraryPreferences.pins = [];
+  assert.deepEqual(items('all', ''), ['Singer', 'Mix']);
+  assert.deepEqual(items('playlists', 'mix', true), ['Mix']);
+  assert.deepEqual(items('all', 'pop', true), ['Hello']);
+  assert.deepEqual(items('tracks', 'singer', true), ['Hello']);
+});
+
+test('direct search playback keeps its source through queue changes and restore', async () => {
+  const { app } = loadApp();
+  const song = { id: 'a', title: 'First', artist: 'Singer', filePath: 'Music/a.mp3' };
+  const nextSong = { id: 'b', title: 'Second' };
+  app.state.tracks = [song, nextSong];
+  const saved = new Map();
+  app.storage.saveStateEntries = async entries => entries.forEach(({ key, value }) => saved.set(key, value));
+  app.storage.saveTrack = async () => {};
+  app.player.play = app.updatePlayerUI = app.updateMediaSession = app.renderHome = () => {};
+  await app.playTrack(song, [], 0, { type: 'search', name: song.title });
+  const context = saved.get('sourcePlaylist');
+  assert.equal(context.type, 'search');
+  assert.equal(app.state.queue.length, 1);
+  assert.deepEqual({ ...app.normalizePlaybackContext(context, nextSong) }, { type: 'search', name: 'Second', id: null });
+  assert.equal(app.normalizePlaybackContext({ type: 'library' }, song).type, 'library');
+  assert.equal(app.normalizePlaybackContext({ type: 'playlist', name: 'Mix' }, song).type, 'playlist');
+});
+
+test('filtered search uses compact subtitles and prefers a custom artist picture over track artwork', () => {
+  const { app, context, local } = loadApp();
+  app.state.tracks = [{ id: 't', title: 'Song', artist: 'Artist', album: 'Album', artworkData: 'cover' }];
+  app.state.playlists = [{ id: 'p', name: 'Mix', trackIds: ['t'] }];
+  const first = filter => context.browseItems(app, filter, '', true)[0];
+  assert.equal(first('tracks').subtitle, 'Artist');
+  assert.equal(first('albums').subtitle, 'Artist');
+  assert.equal(first('playlists').subtitle, '플레이리스트');
+  assert.equal(first('artists').subtitle, '');
+  assert.equal(first('artists').item.coverData, 'cover');
+  local.set('auraArtistCovers', JSON.stringify({ Artist: 'portrait' }));
+  assert.equal(first('artists').item.coverData, 'portrait');
+  assert.equal(context.browseItems(app, 'playlists', '')[0].subtitle, '플레이리스트 • 나');
+});
+
+function playerGestureFixture(docked = false) {
+  const { context } = loadApp();
+  const tools = read('www/js/player-tools.js').replace(/^import .*;$/gm, '').replaceAll('export function ', 'function ');
+  vm.runInContext(tools, context);
+  const listeners = {};
+  const classes = new Set(['active']);
+  const full = {
+    scrollTop: 0, clientHeight: 640, style: {},
+    classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+    addEventListener: (type, listener) => { listeners[type] = listener; },
+    setPointerCapture() {}
+  };
+  const dock = {
+    enabled: docked, distance: 0,
+    drag(distance) { this.distance = distance; },
+    reset() { this.distance = 0; },
+    settle() { this.reset(); }
+  };
+  let closed = 0;
+  const reset = context.bindPlayerDismiss(full, dock, () => { closed++; });
+  function touch(type, y, options = {}) {
+    const point = { identifier: 3, clientX: 120, clientY: y };
+    let prevented = false;
+    listeners[type]({
+      target: { closest: () => false }, touches: [point], changedTouches: [point],
+      cancelable: true, preventDefault: () => { prevented = true; }, ...options
+    });
+    return prevented;
+  }
+  const idle = () => {
+    assert.equal(closed, 0);
+    assert.equal(classes.has('is-dragging'), false);
+    assert.equal(dock.distance, 0);
+    assert.equal(full.style.transform || '', '');
+    assert.equal(full.style.opacity || '1', '1');
+  };
+  return { full, classes, dock, touch, idle, reset, listeners, closed: () => closed };
+}
+
+test('up, down, up on one player touch stays a scroll even when returning to the top', () => {
+  for (const docked of [true, false]) {
+    const { touch, idle, full } = playerGestureFixture(docked);
+    touch('touchstart', 200);
+    assert.equal(touch('touchmove', 190), false);
+    assert.equal(touch('touchmove', 210), false);
+    idle();
+    full.scrollTop = 12;
+    assert.equal(touch('touchmove', 180), false);
+    full.scrollTop = 0;
+    touch('touchmove', 340);
+    touch('touchend', 340);
+    idle();
+  }
+});
+
+test('the player never claims native scrolling, horizontal gestures, controls or a drag from mid-scroll', () => {
+  const { touch, idle, full } = playerGestureFixture();
+  for (const mode of ['native', 'horizontal', 'control', 'scrolled']) {
+    full.scrollTop = mode === 'scrolled' ? 55 : 0;
+    touch('touchstart', 200, mode === 'control' ? { target: { closest: () => true } } : {});
+    full.scrollTop = 0;
+    if (mode === 'horizontal') touch('touchmove', 205, { touches: [{ identifier: 3, clientX: 180, clientY: 205 }] });
+    touch('touchmove', 330, { cancelable: mode !== 'native' });
+    touch('touchend', 330);
+    idle();
+  }
+});
+
+test('cancel, extra fingers, layout changes and lost capture release the player without closing it', () => {
+  for (const docked of [true, false]) {
+    const { touch, idle, reset, listeners, classes, closed } = playerGestureFixture(docked);
+    for (const interrupt of ['cancel', 'multitouch', 'resize']) {
+      touch('touchstart', 200);
+      assert.equal(touch('touchmove', 340), true);
+      assert.ok(classes.has('is-dragging'));
+      if (interrupt === 'cancel') touch('touchcancel', 340);
+      if (interrupt === 'multitouch') touch('touchstart', 340, { touches: [{}, {}] });
+      if (interrupt === 'resize') reset();
+      touch('touchend', 340);
+      idle();
+    }
+    const pointer = { pointerId: 42, pointerType: 'pen', isPrimary: true, button: 0, clientX: 100,
+      clientY: 100, target: { closest: () => false }, cancelable: true, preventDefault() {} };
+    listeners.pointerdown(pointer);
+    listeners.pointermove({ ...pointer, clientY: 230 });
+    assert.ok(classes.has('is-dragging'));
+    listeners.lostpointercapture(pointer);
+    idle();
+    touch('touchstart', 200);
+    touch('touchmove', 350);
+    touch('touchend', 350);
+    assert.equal(closed(), 1);
+  }
+});
+
+test('docked player tracks drag distance, clamps at the mini player and restores the layout', () => {
+  const props = new Map();
+  const shell = {
+    classList: { add() {}, remove() {} },
+    style: { setProperty: (key, value) => props.set(key, value), removeProperty: key => props.delete(key) }
+  };
+  const { context, frames } = loadApp({
+    document: { getElementById: () => shell },
+    globals: {
+      matchMedia: () => ({ matches: false }),
+      cancelAnimationFrame: id => frames.delete(id),
+      getComputedStyle: () => ({ getPropertyValue: key => key === '--dock-height' ? '74px' : '16px' })
+    }
+  });
+  const tools = read('www/js/player-tools.js').replace(/^import .*;$/gm, '').replaceAll('export function ', 'function ');
+  vm.runInContext(tools, context);
+  const layout = { matches: true };
+  const motion = context.createDockMotion({ clientHeight: 664, classList: { contains: () => false } }, layout);
+  assert.equal(motion.enabled, true);
+  motion.drag(287);
+  assert.equal(props.get('--dock-progress'), 0.5);
+  motion.drag(610);
+  assert.equal(props.get('--dock-progress'), 1);
+  assert.equal(props.get('--dock-blend'), 0);
+  motion.settle(false, 240);
+  motion.drag(0);
+  assert.equal(frames.size, 0);
+  assert.equal(props.get('--dock-progress'), 0);
+  let closed = false;
+  motion.settle(true, 280, () => { closed = true; });
+  frames.values().next().value(1300);
+  assert.equal(closed, true);
+  assert.equal(props.size, 0);
+  layout.matches = false;
+  assert.equal(motion.enabled, false);
+});
+
+test('library membership filters albums without altering the local catalog', () => {
+  const { app, context } = loadApp();
+  app.state.tracks = [{ id: '1', title: 'Song', album: 'Release', artist: 'Singer' }];
+  const albums = search => Array.from(context.browseItems(app, 'albums', '', search), r => r.title);
+  assert.deepEqual(albums(false), []);
+  assert.deepEqual(albums(true), ['Release']);
+  app.readCollectionPreference('libraryMembers', ['album:' + app.getAlbumGroups()[0].id, null, 1]);
+  assert.deepEqual(albums(false), ['Release']);
+  app.readCollectionPreference('libraryMembers', []);
+  assert.deepEqual(albums(false), []);
+  assert.deepEqual(albums(true), ['Release']);
+});
+
 test('all library categories preserve sorted contents and search results', () => {
   function render(filter, sort, query) {
-    const container = {
-      children: [],
-      set innerHTML(value) { this.children = []; this.html = value; },
-      classList: { add() {}, remove() {} },
-      appendChild(row) { this.children.push(row); }
-    };
-    const { app } = loadApp({ document: { getElementById: id => id === 'library-list' ? container : {} } });
-    app.createTrackRow = track => ({ id: track.id, title: track.title });
-    app.createCollectionRow = ({ title, coverData, secondaryText }) => ({ title, coverData, secondaryText });
+    const { app, context } = loadApp();
     app.state.tracks = [
       { id: '1', title: 'Z', artist: '나', album: 'B', addedAt: 3, lastPlayedAt: 9, duration: 12 },
       { id: '2', title: 'A', artist: '가', album: 'A', addedAt: 1, lastPlayedAt: 4, duration: 20 },
@@ -208,24 +787,29 @@ test('all library categories preserve sorted contents and search results', () =>
       { id: 'p1', name: '첫 번째', trackIds: ['3', '1', 'missing'], createdAt: 2 },
       { id: 'p2', name: '두 번째', trackIds: ['2'], createdAt: 5 }
     ];
+    app.readCollectionPreference('libraryMembers', ['artist:나', 'artist:가', ...app.getAlbumGroups().map(a => 'album:' + a.id)]);
     app.state.activeFilter = filter;
     app.state.activeSort = app.state.librarySortMode = sort;
-    app.renderLibrary(query);
-    return container.children.map(row => row.id || row.title);
+    return Array.from(context.browseItems(app, filter, query), row => row.type === 'track' ? row.id : row.title);
   }
   const expected = {
-    tracks: { title_asc: ['2', '3', '1'], recent_desc: ['1', '2', '3'], addedAt_desc: ['1', '3', '2'] },
     albums: { title_asc: ['A', 'B'], recent_desc: ['B', 'A'], addedAt_desc: ['B', 'A'] },
     artists: { title_asc: ['가', '나'], recent_desc: ['나', '가'], addedAt_desc: ['나', '가'] },
     playlists: { title_asc: ['두 번째', '첫 번째'], recent_desc: ['첫 번째', '두 번째'], addedAt_desc: ['두 번째', '첫 번째'] }
   };
-  for (const filter of ['all', 'tracks', 'albums', 'artists', 'playlists']) {
+  for (const filter of ['all', 'albums', 'artists', 'playlists']) {
     for (const sort of ['title_asc', 'recent_desc', 'addedAt_desc']) {
       for (const query of ['', 'A', '없는 항목']) {
         let result;
         if (query === '없는 항목') result = [];
-        else if (query === 'A') result = filter === 'albums' ? ['A'] : ['all', 'tracks'].includes(filter) ? ['2'] : [];
-        else result = filter === 'all' ? [...expected.playlists[sort], ...expected.tracks[sort]] : expected[filter][sort];
+        else if (query === 'A') result = { all: ['A'], albums: ['A'] }[filter] || [];
+        else if (filter === 'all') {
+          result = {
+            title_asc: ['가', '나', '두 번째', '첫 번째', 'A', 'B'],
+            addedAt_desc: ['두 번째', '나', 'B', '첫 번째', '가', 'A'],
+            recent_desc: ['나', 'B', '첫 번째', '두 번째', '가', 'A']
+          }[sort];
+        } else result = expected[filter][sort];
         assert.deepEqual(render(filter, sort, query), result, `${filter}/${sort}/${query}`);
       }
     }
@@ -280,10 +864,10 @@ test('an unknown native duration preserves the loaded track length while positio
   await app.player.loadTrack({ id: 'b', filePath: 'Music/b', duration: 60 }, 0, { skipNativeLoad: true });
   window.__auraSoundNativePlaybackState(true, 1250, 0, 1, 'b');
   advance(250);
-  assert.equal(app.player.audio.currentTime, 1.5);
-  assert.equal(app.player.audio.duration, 60);
+  assert.equal(app.player.getCurrentTime(), 1.5);
+  assert.equal(app.player.duration, 60);
   window.__auraSoundNativePlaybackState(true, 1500, 62000, 1, 'b');
-  assert.equal(app.player.audio.duration, 62);
+  assert.equal(app.player.duration, 62);
 });
 
 test('hidden UI stops its timer while native time continues and resumes correctly', () => {
@@ -357,7 +941,7 @@ test('filtered multi-selection saves large audio files once, even when duration 
   const realOpen = app.openAddMusicModal.bind(app);
   let tracks;
   app.openAddMusicModal = pending => { tracks = pending; realOpen(pending); };
-  app.showModal = (_title, _body, callback) => { confirm.onclick = callback; };
+  app.showMusicImport = (_body, callback) => { confirm.onclick = callback; };
   app.renderAll = app.updateSettingsUI = () => {};
   app.storage.saveTrack = async track => {
     assert.equal(track.fileBlob, undefined);
@@ -391,30 +975,6 @@ test('storage failure removes the unregistered file and permits saving the next 
   await app.saveSelectedMusic({ id: 'saved', fileBlob });
   assert.deepEqual(deleted, ['Music/failed']);
   assert.deepEqual(Array.from(app.state.tracks, track => track.id), ['saved']);
-});
-
-test('file info releases its audio context on successful and failed decoding', async () => {
-  for (const fail of [false, true]) {
-    let closed = 0;
-    class AudioContext {
-      async decodeAudioData() {
-        if (fail) throw new Error('unsupported audio');
-        return { sampleRate: 48000, numberOfChannels: 2 };
-      }
-      async close() { closed++; }
-    }
-    const { app, context, window } = loadApp({
-      globals: { AudioContext }, document: { getElementById: () => ({ style: {} }) }
-    });
-    window.AudioContext = AudioContext;
-    context.NativeMusicStorage.readAsBlob = async () => ({ size: 32000, arrayBuffer: async () => new ArrayBuffer(1) });
-    let body;
-    app.showModal = (_, value) => { body = value; };
-    await app.openFileInfo({ filePath: 'Music/a.mp3', fileSize: 32000, duration: 2 });
-    assert.equal(closed, 1);
-    assert.match(body, /128 kbps/);
-    if (!fail) assert.match(body, /2ch/);
-  }
 });
 
 test('marquee requests coalesce and measure all widths before writing styles', () => {
@@ -499,6 +1059,37 @@ test('bulk metadata writes omit blobs and settle only after transaction commit',
   assert.equal(completed, true);
 });
 
+test('Connect selects a route without launching the Android output switcher', () => {
+  const activity = read('android/app/src/main/java/com/aurasound/app/MainActivity.java');
+  assert.doesNotMatch(activity, /showSystemOutputSwitcher|ACTION_SOUND_SETTINGS|openAudioOutput\(/);
+  assert.match(activity, /router\.selectRoute\(type, target\)/);
+  assert.match(activity, /AuraSoundPlaybackService\.preferOutput\(device\)/);
+  assert.match(activity, /onConfigurationChanged\([^)]*\)\s*\{[^}]*updateAudioOutput\(\)/);
+});
+
+test('Android registers the music directory, file and catalog bridges before Capacitor loads the page', () => {
+  const activity = read('android/app/src/main/java/com/aurasound/app/MainActivity.java');
+  const load = activity.match(/protected void load\(\)\s*\{([\s\S]*?)super\.load\(\);/)?.[1];
+  assert.ok(load);
+  assert.match(load, /getExternalFilesDir\(Environment\.DIRECTORY_MUSIC\)/);
+  assert.match(load, /new File\(externalFilesDir, "AuraSound"\)/);
+  assert.match(load, /addJavascriptInterface\(new AuraSoundBridge\(\), "AuraSoundNative"\)/);
+  assert.match(load, /addJavascriptInterface\(libraryCatalog, "AuraSoundLibrary"\)/);
+  assert.match(activity, /@JavascriptInterface\s+public synchronized void importBackup\(\)/);
+});
+
+test('missing Android bridges stop initialization before an empty web library can be opened', async () => {
+  const { app, window } = loadApp();
+  window.Capacitor = { getPlatform: () => 'android' };
+  app.storage.openWebDatabase = () => assert.fail('must not fall back to browser storage');
+  await assert.rejects(app.storage.init(), /Android 음악 저장소/);
+  window.AuraSoundNative = { beginImport() {} };
+  await assert.rejects(app.storage.init(), /Android 음악 저장소/);
+  window.AuraSoundLibrary = { isInitialized: () => true };
+  delete window.AuraSoundNative;
+  await assert.rejects(app.storage.init(), /Android 음악 저장소/);
+});
+
 function androidLibraryFixture() {
   const stores = { tracks: new Map(), playlists: new Map(), appState: new Map() };
   let initialized = false;
@@ -529,6 +1120,30 @@ function androidLibraryFixture() {
   return { catalog, files, names, launch };
 }
 
+test('reconnected Android catalog takes priority over empty browser data and opens the backup picker', async () => {
+  const { catalog, files } = androidLibraryFixture();
+  catalog.putRecords('tracks', JSON.stringify([{ id: 'a', title: 'Saved', filePath: 'Music/a.mp3' }]));
+  catalog.putRecords('playlists', JSON.stringify([{ id: 'p', trackIds: ['a'] }]));
+  catalog.finishMigration();
+  const { app, window, context } = loadApp();
+  window.androidBridge = {};
+  window.AuraSoundLibrary = catalog;
+  let opened = 0;
+  window.AuraSoundNative = { ...files, beginImport() {}, importBackup() { opened++; } };
+  app.storage.openWebDatabase = async () => {};
+  app.storage.runTransaction = () => assert.fail('do not replace the native catalog');
+  await app.storage.init();
+  assert.equal((await app.storage.getAllTracks())[0].title, 'Saved');
+  assert.equal((await app.storage.getAllPlaylists())[0].trackIds[0], 'a');
+  window.alert = () => assert.fail('Backup import must open the picker directly');
+  await app.importBackup();
+  await app.importBackup();
+  assert.equal(opened, 1);
+  await app.handleBackupResult('cancel');
+  await app.importBackup();
+  assert.equal(opened, 2);
+});
+
 test('empty Android web database recovers original and ZIP filenames once and exports their audio paths', async () => {
   const { launch, files } = androidLibraryFixture();
   const app = launch({ appState: [{ key: 'theme', value: 'dark' }] });
@@ -547,6 +1162,84 @@ test('empty Android web database recovers original and ZIP filenames once and ex
   const reopened = launch().storage;
   await reopened.init();
   assert.equal((await reopened.getAllTracks()).length, 2);
+});
+
+test('import prefers backup edits and settings while retaining unrelated local tracks and playlists', async () => {
+  const { app, local } = loadApp();
+  const song = { id: 'a', title: 'old', filePath: 'Music/a' };
+  const list = { id: 'p', name: 'old', trackIds: [], coverData: 'old' };
+  app.state.tracks = [song, { id: 'local' }];
+  app.state.playlists = [list, { id: 'local-list', trackIds: ['local'] }];
+  const settings = new Map([['volume', 75], ['viewMode', 'list']]);
+  local.set('auraArtistCovers', JSON.stringify({ A: 'old', Local: 'keep' }));
+  app.storage.getStateKey = async key => settings.get(key);
+  app.storage.saveStateKey = async (key, value) => settings.set(key, value);
+  let savedSong, savedList;
+  app.storage.saveTrack = async track => { savedSong = track; };
+  app.storage.savePlaylist = async playlist => { savedList = playlist; };
+  app.renderAll = app.updateSettingsUI = app.backupProgress.showImportSummary = () => {};
+  await app.handleBackupResult('imported', JSON.stringify({
+    tracks: [{ id: 'a', title: 'restored', filePath: 'Music/a' }],
+    playlists: [{ id: 'p', name: 'restored', trackIds: ['a', 'a'] }],
+    artistCovers: { A: 'new' },
+    appState: [{ key: 'volume', value: 0 }, { key: 'viewMode', value: 'grid' }]
+  }));
+  assert.equal(savedSong.title, 'restored');
+  assert.equal(song.title, savedSong.title);
+  assert.equal(list.name, savedList.name);
+  assert.equal(list.coverData, undefined);
+  assert.deepEqual(Array.from(list.trackIds), ['a', 'a']);
+  assert.deepEqual(app.state.tracks.map(t => t.id), ['a', 'local']);
+  assert.deepEqual(app.state.playlists.map(p => p.id), ['p', 'local-list']);
+  assert.equal(settings.get('volume'), 0);
+  assert.equal(app.player.volume, 0);
+  assert.equal(app.state.activeViewMode, 'grid');
+  assert.deepEqual(JSON.parse(local.get('auraArtistCovers')), { A: 'new', Local: 'keep' });
+});
+
+test('backup round trip includes original artwork, artist lists, search history and the live queue position', async () => {
+  const { app, window, local } = loadApp();
+  const tracks = [{ id: 'a', filePath: 'Music/old' }, { id: 'b', filePath: 'Music/b' }];
+  const cover = { id: 'artist:A', sourceData: 'data:image/jpeg;base64,YQ==', settings: { zoom: 1.2, x: 45, y: 60 } };
+  local.set('auraArtistTrackOrder', '{"A":["b","a"]}');
+  local.set('auraArtistHiddenTracks', '{"A":["b"]}');
+  local.set('recentQueries', '["노래","album"]');
+  let data;
+  window.AuraSoundNative = { beginImport() {}, exportBackup(json) { data = JSON.parse(json); } };
+  app.storage.getAllTracks = async () => tracks;
+  app.storage.getAllPlaylists = async () => [];
+  app.storage.getAllCoverSources = async () => [cover];
+  app.storage.getAllState = async () => [{ key: 'lastPlaybackPosition', value: 1 }];
+  Object.assign(app.state, { tracks, queue: [tracks[0], { id: 'missing' }, tracks[1], tracks[0]],
+    queueIndex: 3, currentTrackId: 'a', isShuffle: true, repeatMode: 'one' });
+  app.shuffleSource = ['a', 'b', 'missing', 'a'];
+  app.shufflePositions = [3, 2, 1, 0];
+  app.player.currentTrackId = 'a';
+  app.player.currentTime = 17;
+  await app.exportBackup();
+  data.tracks[0].filePath = 'Music/new';
+  const target = loadApp();
+  const restored = target.app;
+  let source;
+  const saved = new Map();
+  restored.storage.saveStateEntries = async entries => entries.forEach(({ key, value }) => saved.set(key, value));
+  restored.storage.saveCoverSource = async record => { source = record; };
+  restored.storage.saveTrack = async () => {};
+  restored.renderAll = restored.updateSettingsUI = restored.updatePlayerUI = restored.updateMediaSession = () => {};
+  restored.backupProgress.showImportSummary = (_results, _tracks, _lists, messages) => assert.equal(messages.length, 0);
+  await restored.handleBackupResult('imported', JSON.stringify(data));
+  assert.deepEqual(JSON.parse(JSON.stringify(source)), cover);
+  for (const key of ['auraArtistTrackOrder', 'auraArtistHiddenTracks', 'recentQueries']) {
+    assert.equal(target.local.get(key), local.get(key));
+  }
+  assert.equal(saved.get('lastPlaybackPosition'), 17);
+  assert.equal(restored.player.currentTime, 17);
+  assert.deepEqual(Array.from(saved.get('queue'), t => t.filePath), ['Music/new', 'Music/b', 'Music/new']);
+  assert.equal(restored.state.queueIndex, 2);
+  assert.equal(restored.state.repeatMode, 'one');
+  assert.equal(restored.state.isShuffle, true);
+  assert.deepEqual(Array.from(restored.shuffleSource), ['a', 'b', 'a']);
+  assert.deepEqual(Array.from(restored.shufflePositions), [2, 1, 0]);
 });
 
 test('a good backup reconnects its playlist to recovered tracks and restores edited metadata', async () => {
@@ -601,9 +1294,26 @@ test('a backup restores the custom cover and order for the correct album when ti
   assert.equal(albums.get(otherAlbum).coverData, 'other-custom');
   assert.equal(restored.getTrackArtworkData(tracks[0]), customCover);
 
-  // A legacy backup contains no album overrides.
   await restored.handleBackupResult('imported', '{"albumCovers":{},"albumTrackOrder":{}}');
   assert.equal(restored.getTrackArtworkData(tracks[0]), customCover);
+});
+
+test('album dates use Korean year-month-day order and omit only the current year', () => {
+  const label = {};
+  const { app } = loadApp({ document: { getElementById: id => id === 'album-release-info' ? label : {} } });
+  const year = new Date().getFullYear();
+  for (const [date, expected] of [
+    [`${year}-03-07`, '3월 7일'],
+    [`${year - 1}-12-31`, `${year - 1}년 12월 31일`],
+    [`${year + 1}-01-01`, `${year + 1}년 1월 1일`]
+  ]) {
+    app.albumReleases.set('test', { type: 'ep', date });
+    app.renderAlbumRelease('test');
+    assert.equal(label.textContent, 'EP • ' + expected);
+  }
+  app.albumReleases.delete('test');
+  app.renderAlbumRelease('test');
+  assert.equal(label.hidden, true);
 });
 
 test('album release metadata round-trips by artist and tolerates older or malformed backups', async () => {
@@ -633,7 +1343,7 @@ test('album release metadata round-trips by artist and tolerates older or malfor
     { key: otherKey, value: { type: 'album', date: '2026-05-05' } },
     { key: 'albumRelease:invalid', value: { type: 'unknown', date: '2023-02-29' } }
   ] });
-  assert.deepEqual({ ...restored.albumReleases.get(otherId) }, existing);
+  assert.deepEqual({ ...restored.albumReleases.get(otherId) }, { type: 'album', date: '2026-05-05' });
   assert.deepEqual({ ...restored.albumReleases.get('invalid') }, { type: '', date: '' });
   await restored.restoreBackupPreferences({});
   assert.deepEqual({ ...await restored.storage.getStateKey(key) }, leapDay);
@@ -845,7 +1555,6 @@ test('an intentional Android reset does not reimport stale web records and an em
   let exported = false;
   files.beginImport = () => {};
   files.exportBackup = () => { exported = true; };
-  // Native alerts normally open a DOM dialog. Observe the message in isolation.
   const { app: exporter, window } = loadApp({ globals: { alert: () => { warned = true; } } });
   window.AuraSoundNative = files;
   exporter.storage = app.storage;
@@ -872,6 +1581,58 @@ test('read errors and aborted writes reject instead of leaving callers waiting',
   await rejectedWrite;
 });
 
+test('playlist deletion and reset defer their separate actions until confirmation', async () => {
+  const { app, context, window } = loadApp();
+  const playlist = { id: 'p', name: '내 플레이리스트 #2', trackIds: ['song'] };
+  app.state.playlists = [playlist, { id: 'keep' }];
+  app.state.tracks = [{ id: 'song' }];
+  const writes = [];
+  let prompt;
+  app.showActionConfirmation = options => { prompt = options; };
+  app.switchView = () => {};
+  app.updateSettingsUI = () => {};
+  app.storage.deletePlaylist = async id => writes.push(id);
+  app.storage.clearAll = async () => writes.push('database');
+  window.AuraSoundNative = { clearMusicFiles: () => writes.push('files') };
+  context.localStorage.clear = () => writes.push('settings');
+  app.sendNativeMessage = type => writes.push(type);
+  window.location = { reload: () => writes.push('reload') };
+
+  app.confirmPlaylistDeletion(playlist);
+  assert.equal(prompt.message, '내 플레이리스트 #2을(를) 삭제하시겠어요?');
+  assert.equal(prompt.accept, '삭제');
+  assert.deepEqual(writes, []);
+  await prompt.run();
+  assert.deepEqual(writes, ['p']);
+  assert.deepEqual(app.state.playlists.map(item => item.id), ['keep']);
+  assert.equal(app.state.tracks[0].id, 'song');
+
+  app.resetAppData();
+  assert.equal(prompt.accept, '초기화');
+  assert.match(prompt.message, /복구할 수 없습니다/);
+  assert.deepEqual(writes, ['p']);
+  await prompt.run();
+  assert.deepEqual(writes, ['p', 'database', 'files', 'settings', 'resetPlayback', 'reload']);
+});
+
+test('multiple playlist destinations commit together on web and Android', async () => {
+  const { storage, transactions } = controlledStorage();
+  const changes = [{ id: 'first', trackIds: ['a'] }, { id: 'second', trackIds: ['a', 'b'] }];
+  await storage.savePlaylists([]);
+  const write = storage.savePlaylists(changes);
+  assert.equal(transactions.length, 1);
+  const [tx] = transactions;
+  assert.deepEqual(tx.stores, ['playlists']);
+  assert.deepEqual(tx.operations.map(op => op.value), changes);
+  tx.oncomplete();
+  await write;
+
+  const native = [];
+  storage.library = { putRecords(store, records) { native.push([store, JSON.parse(records)]); } };
+  await storage.savePlaylists(changes);
+  assert.deepEqual(native, [['playlists', changes]]);
+});
+
 test('state entries and reset each use one transaction across the required stores', async () => {
   const { storage, transactions } = controlledStorage();
   const state = storage.saveStateEntries([
@@ -885,4 +1646,162 @@ test('state entries and reset each use one transaction across the required store
   assert.deepEqual(transactions[1].stores, ['tracks', 'playlists', 'appState', 'coverSources']);
   assert.equal(transactions[1].operations.length, 4);
   transactions[1].oncomplete(); await reset;
+});
+
+test('native playback advances at normal speed even with a legacy rate argument', () => {
+  const { app, window, advance } = loadApp();
+  app.state.currentTrackId = 'a';
+  window.__auraSoundNativePlaybackState(true, 1000, 60000, 2, 'a');
+  advance(500);
+  assert.equal(app.player.getCurrentTime(), 1.5);
+  assert.equal(app.player.cycleSpeed, undefined);
+  assert.equal(app.player.setPlaybackRate, undefined);
+});
+
+test('collection pull stays within the visible song region and releases cleanly', () => {
+  const { app } = loadApp();
+  const props = new Map();
+  const content = { getBoundingClientRect: () => ({ top: 0, bottom: 600 }) };
+  const region = {
+    closest: () => content,
+    getBoundingClientRect: () => ({ top: -1000, height: 1600 }),
+    classList: { toggle() {} },
+    style: { setProperty: (key, value) => props.set(key, value), removeProperty: key => props.delete(key) }
+  };
+  app.setDetailPull(region, -2000, 600);
+  assert.ok(Number(props.get('--list-stretch')) <= 1.03);
+  assert.equal(props.get('--list-anchor'), '1600px');
+  app.setDetailPull(region, 0);
+  assert.equal(props.has('--list-stretch'), false);
+});
+
+function deletionFixture() {
+  const fixture = loadApp();
+  const { app } = fixture;
+  app.state.tracks = ['a', 'b', 'c'].map(id => ({ id, title: id.toUpperCase() }));
+  app.state.playlists = [{ id: 'p', trackIds: ['a', 'b', 'a'] }, { id: 'other', trackIds: ['b'] }];
+  app.albumCollections.set('album_custom', { name: '테스트', trackIds: ['a', 'b', 'c'] });
+  app.state.currentTrackId = 'b';
+  app.state.queue = [0, 1, 0, 2].map(i => app.state.tracks[i]);
+  app.state.queueIndex = 1;
+  app.state.playbackContext = { id: 'p', trackIds: ['a', 'b', 'a'] };
+  app.shuffleSource = ['b', 'c', 'a'];
+  app.syncNativeQueue = app.refreshTrackViews = app.updateSettingsUI = () => {};
+  fixture.writes = [];
+  app.storage.removeTracks = async (...args) => fixture.writes.push(args);
+  app.showActionConfirmation = options => { fixture.prompt = options; };
+  return fixture;
+}
+
+test('album and track deletion require confirmation and leave tracks untouched until accepted', async () => {
+  const f = deletionFixture();
+  const { app, writes } = f;
+  const deleted = [];
+  app.deleteAlbum = async id => deleted.push(id);
+  app.renderAll = app.updatePlayerUI = app.updateMediaSession = () => {};
+  app.confirmAlbumDeletion({ id: 'album_custom', name: '테스트' });
+  assert.equal(f.prompt.title, '앨범 삭제하기');
+  assert.match(f.prompt.message, /테스트.*수록곡/);
+  assert.deepEqual(deleted, []);
+  await f.prompt.run();
+  assert.deepEqual(deleted, ['album_custom']);
+  assert.equal(app.state.tracks.length, 3);
+  app.confirmTrackDeletion('a');
+  assert.equal(f.prompt.title, '노래 삭제하기');
+  assert.match(f.prompt.message, /A.*기기/);
+  assert.equal(writes.length, 0);
+});
+
+test('bulk deletion commits once and preserves current position, unaffected playlists and queue order', async () => {
+  const f = deletionFixture();
+  const { app, writes } = f;
+  await app.deleteTracks(app.tracksByIds(['a', 'c']));
+  assert.equal(writes.length, 1);
+  const [ids, playlists, entries] = writes[0];
+  assert.deepEqual(Array.from(ids), ['a', 'c']);
+  assert.deepEqual(Array.from(playlists, p => p.id), ['p']);
+  assert.deepEqual(app.state.playlists[0].trackIds, ['b']);
+  assert.deepEqual(app.albumCollections.get('album_custom').trackIds, ['b']);
+  assert.deepEqual(app.shuffleSource, ['b']);
+  assert.deepEqual(app.state.playbackContext.trackIds, ['b']);
+  assert.deepEqual(app.state.queue.map(t => t.id), ['b']);
+  assert.equal(app.state.queueIndex, 0);
+  assert.equal(app.state.currentTrackId, 'b');
+  assert.equal(entries.find(e => e.key === 'queueIndex').value, 0);
+});
+
+test('deleting the current song clears resume state and releases playback', async () => {
+  const f = deletionFixture();
+  const { app, document, writes } = f;
+  document.getElementById = id => id === 'mini-player' ? { classList: { add() {} } } : null;
+  app.closeFullPlayer = () => {};
+  const released = [];
+  app.player.releaseTrack = id => released.push(id);
+  app.confirmTrackDeletion('b');
+  await f.prompt.run();
+  assert.deepEqual(released, ['b']);
+  assert.equal(app.state.currentTrackId, null);
+  assert.equal(app.state.queueIndex, -1);
+  const state = Object.fromEntries(writes[0][2].map(e => [e.key, e.value]));
+  assert.equal(state.lastTrackId, null);
+  assert.equal(state.lastPlaybackPosition, 0);
+  assert.equal(state.sourcePlaylist, null);
+});
+
+test('native partial failure retains failed tracks and skips successful deletions on retry', async () => {
+  const f = deletionFixture();
+  const { app, window } = f;
+  const calls = [];
+  window.AuraSoundNative = { deleteMusicFile(path) { calls.push(path); return calls.length !== 2; } };
+  for (const track of app.state.tracks) track.filePath = track.id;
+  const tracks = app.tracksByIds(['a', 'c']);
+  await assert.rejects(app.deleteTracks(tracks), /삭제 실패/);
+  assert.deepEqual(app.state.tracks.map(t => t.id), ['b', 'c']);
+  await app.deleteTracks(tracks);
+  assert.deepEqual(calls, ['a', 'c', 'c']);
+  assert.deepEqual(app.state.tracks.map(t => t.id), ['b']);
+});
+
+test('storage groups track, audio, cover, playlist and state changes in one transaction', async () => {
+  const { storage, transactions } = controlledStorage();
+  const args = [['a', 'b'], [{ id: 'p', trackIds: [] }], [{ key: 'queue', value: [] }]];
+  storage.browserAudio = true;
+  const pending = storage.removeTracks(...args);
+  assert.equal(transactions.length, 1);
+  const tx = transactions[0];
+  assert.deepEqual(tx.operations.filter(op => op.type === 'delete').map(op => op.value).sort(),
+    ['a', 'a', 'b', 'b', 'track:a', 'track:b']);
+  assert.deepEqual(tx.operations.filter(op => op.type === 'put').map(op => op.name), ['playlists', 'appState']);
+  tx.oncomplete();
+  await pending;
+  storage.db = null;
+  let native;
+  storage.library = { removeTracks(...input) { native = input.map(value => JSON.parse(value)); } };
+  await storage.removeTracks(...args);
+  assert.deepEqual(native, args);
+});
+
+test('unsupported native catalog never deletes a file', async () => {
+  const f = deletionFixture();
+  let calls = 0;
+  f.app.storage.library = {};
+  f.window.AuraSoundNative = { deleteMusicFile() { calls++; return true; } };
+  f.app.state.tracks[0].filePath = 'song';
+  f.app.confirmTrackDeletion('a');
+  await assert.rejects(f.prompt.run(), /보관함/);
+  assert.equal(calls, 0);
+  assert.equal(f.app.state.tracks.length, 3);
+});
+
+test('failed browser transaction preserves collection and playback for retry', async () => {
+  const f = deletionFixture();
+  const { app } = f;
+  app.storage.removeTracks = async () => { throw new Error('aborted'); };
+  app.confirmTrackDeletion('b');
+  await assert.rejects(f.prompt.run(), /aborted/);
+  assert.equal(app.state.currentTrackId, 'b');
+  assert.equal(app.state.tracks.length, 3);
+  assert.equal(app.state.queue.length, 4);
+  assert.deepEqual(app.state.playlists[0].trackIds, ['a', 'b', 'a']);
+  assert.deepEqual(app.albumCollections.get('album_custom').trackIds, ['a', 'b', 'c']);
 });

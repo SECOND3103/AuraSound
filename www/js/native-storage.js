@@ -63,8 +63,7 @@ export class NativeMusicStorage {
   static deleteFile(relativePath) {
     const bridge = getNativeBridge();
     if (!bridge || !relativePath) return null;
-    const result = bridge.deleteMusicFile(relativePath);
-    return result === false ? false : true;
+    return bridge.deleteMusicFile(relativePath) === true;
   }
 
   static clearFiles() {

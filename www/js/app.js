@@ -1,61 +1,85 @@
-window.__auraSoundNativeAction = function(action, value) {
+import { bindBrowse, browseItems } from './browse.js';
+import { bindPlayerTools, bindPlayerDismiss, createDockMotion } from './player-tools.js';
+import { openNameDialog, openPlaylistPicker } from './collection-creation.js';
+import { bindQueueSheet } from './queue-sheet.js';
+import { bindOutputs } from './outputs.js';
+import { openCollectionDetails } from './collection-details.js';
+import { openCollectionWorkspace } from './playlist-workspace.js';
+import { BackupProgress } from './backup-progress.js';
+import { StorageManager } from './storage.js';
+import { AudioPlayer } from './audio-player.js';
+import { WebAudioPlayer } from './web-audio-player.js';
+import { NativeMusicStorage } from './native-storage.js';
+import { escapeHtml, formatTime, formatTotalTime } from './utils.js';
+
+window.__auraSoundNativeAction = function (action, value, queueIndex) {
   try {
-    if (!window.app || !window.app.player) return;
+    const app = window.app;
+    if (!app?.player) return;
 
     switch (action) {
       case 'ended': {
         const endedTrackId = String(value || '');
-        const current = window.app.getCurrentTrack();
-        if (!current || (endedTrackId && endedTrackId !== window.app.state.currentTrackId)) break;
+        const current = app.getCurrentTrack();
+        if (!current || (endedTrackId && endedTrackId !== app.state.currentTrackId)) break;
 
-        if (window.app.state.repeatMode === 'one') {
-          if (window.app._repeatRestarting) break;
-          window.app._repeatRestarting = true;
-          window.app.player.seekTo(0);
-          window.app.player.play();
-          setTimeout(() => { window.app._repeatRestarting = false; }, 100);
+        if (app.state.repeatMode === 'one') {
+          if (app._repeatRestarting) break;
+          app._repeatRestarting = true;
+          app.player.seekTo(0);
+          app.player.play();
+          setTimeout(() => {
+            app._repeatRestarting = false;
+          }, 100);
         } else {
-          window.app.playNext(false);
-          window.app.refreshQueueIfOpen();
+          app.playNext(false);
+          app.refreshQueueIfOpen();
         }
         break;
       }
+      case 'sleepTimerEnded':
+        app.queueSheet?.syncTimer();
+        break;
       case 'error': {
         const errorTrackId = String(value || '');
-        if (errorTrackId && errorTrackId !== window.app.state.currentTrackId) break;
-        window.app.player.paused = true;
-        window.app.player.clockRunning = false;
-        window.app.player.stopTimeUpdates();
-        window.app.player.emit('playstate', false);
+        if (errorTrackId && errorTrackId !== app.state.currentTrackId) break;
+        app.player.paused = true;
+        app.player.clockRunning = false;
+        app.player.stopTimeUpdates();
+        app.player.emit('playstate', false);
         break;
       }
       case 'nativeTransition': {
         const trackId = String(value || '');
-        const index = window.app.state.queue.findIndex(track => track.id === trackId);
+        const queue = app.state.queue;
+        const index = queue[queueIndex]?.id === trackId ? queueIndex : queue.findIndex(track => track.id === trackId);
         if (index < 0) break;
-        const track = window.app.state.queue[index];
+        // A seek initiated by playTrack can echo the same slot back from Android.
+        if (index === app.state.queueIndex && app.state.currentTrackId === trackId) break;
+        const track = app.state.queue[index];
         if (!track) break;
-        window.app.state.queueIndex = index;
-        window.app.state.currentTrackId = track.id;
-        window.app.state.currentPlaybackPosition = 0;
-        window.app.player.currentTrackId = track.id;
-        window.app.player.src = `native://${track.id}`;
-        window.app.player.duration = Number(track.duration) || 0;
-        window.app.player.currentTime = 0;
-        window.app.player.lastStatePosition = 0;
-        window.app.player.lastStateAt = performance.now();
-        void window.app.storage.savePlaybackState(track.id, 0);
-        track.playCount = (track.playCount || 0) + 1;
-        track.lastPlayedAt = Date.now();
-        void window.app.storage.saveTrack(track);
-        void window.app.storage.saveStateKey('queueIndex', index);
-        window.app.updatePlayerUI(track);
-        window.app.refreshQueueIfOpen();
-        window.app.renderHome();
+        app.state.queueIndex = index;
+        app.state.currentTrackId = track.id;
+        app.state.currentPlaybackPosition = 0;
+        app.player.currentTrackId = track.id;
+        app.player.src = `native://${track.id}`;
+        app.player.duration = Number(track.duration) || 0;
+        app.player.currentTime = 0;
+        app.player.lastStatePosition = 0;
+        app.player.lastStateAt = performance.now();
+        void app.recordTrackPlay(track, app.state.playbackContext);
+        void app.storage.saveStateEntries([
+          { key: 'lastTrackId', value: track.id },
+          { key: 'lastPlaybackPosition', value: 0 },
+          { key: 'queueIndex', value: index }
+        ]);
+        app.updatePlayerUI(track);
+        app.refreshQueueIfOpen();
+        app.renderHome();
         break;
       }
       case 'back':
-        window.app.handleBackNavigation();
+        app.handleBackNavigation();
         break;
     }
   } catch (err) {
@@ -63,19 +87,64 @@ window.__auraSoundNativeAction = function(action, value) {
   }
 };
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.1.0';
+
+// Track IDs can repeat. Each queue slot has its own position in the unshuffled list.
+// Rebuild dense positions after removals and when loading older ID-only backups.
+function restoreShuffleOrder(queue, source, positions) {
+  const ids = Array.isArray(source) ? source : [];
+  const byPosition = [];
+  if (Array.isArray(positions) && positions.length === queue.length &&
+      positions.every((p, i) => Number.isInteger(p) && p >= 0 && p < ids.length && ids[p] === queue[i].id) &&
+      new Set(positions).size === queue.length) {
+    positions.forEach((position, i) => { byPosition[position] = i; });
+  } else {
+    const available = new Map();
+    for (let i = ids.length - 1; i >= 0; i--) {
+      if (!available.has(ids[i])) available.set(ids[i], []);
+      available.get(ids[i]).push(i);
+    }
+    let appended = ids.length;
+    queue.forEach((track, i) => {
+      const position = available.get(track.id)?.pop() ?? appended++;
+      byPosition[position] = i;
+    });
+  }
+  const shuffleSource = [];
+  const shufflePositions = [];
+  byPosition.forEach(i => {
+    shufflePositions[i] = shuffleSource.length;
+    shuffleSource.push(queue[i].id);
+  });
+  return { shuffleSource, shufflePositions };
+}
+
 const SPLIT_PLAYER_QUERY = '(min-width: 840px)';
 const TOUCH_DRAG_SLOP = 12;
 const ALBUM_RELEASE_PREFIX = 'albumRelease:';
 const ALBUM_COLLECTION_PREFIX = 'albumCollection:';
-const ALBUM_TYPES = new Map([['album', '앨범'], ['ep', 'EP'], ['single', '싱글'], ['compilation', '컴필레이션']]);
+const BACKUP_LOCAL_MAPS = [
+  ['auraArtistCovers', 'artistCovers', '아티스트 커버'],
+  ['auraAlbumCovers', 'albumCovers', '앨범 커버'],
+  ['auraAlbumTrackOrder', 'albumTrackOrder', '앨범 곡 순서'],
+  ['auraArtistTrackOrder', 'artistTrackOrder', '아티스트 곡 순서'],
+  ['auraArtistHiddenTracks', 'artistHiddenTracks', '아티스트 숨긴 곡']
+];
+const ALBUM_TYPES = new Map([
+  ['album', '앨범'],
+  ['ep', 'EP'],
+  ['single', '싱글'],
+  ['compilation', '컴필레이션']
+]);
 
 function albumReleaseInfo(value) {
   const type = ALBUM_TYPES.has(value?.type) ? value.type : '';
   const date = typeof value?.date === 'string' ? value.date : '';
   const parsed = /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(date) && new Date(date + 'T00:00:00Z');
   const validDate = parsed && Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(date);
-  return { type, date: validDate ? date : '' };
+  const release = { type, date: validDate ? date : '' };
+  if (typeof value?.description === 'string' && value.description.trim()) release.description = value.description.trim();
+  return release;
 }
 
 function smoothProgress(value) {
@@ -83,11 +152,41 @@ function smoothProgress(value) {
   return t * t * (3 - 2 * t);
 }
 
+// Track edits can change either tag in place. Keep derived IDs out of saved records.
+const albumTagIds = new WeakMap();
 function albumTagId(track) {
-  const name = track?.album?.trim();
-  if (!name || name.toLowerCase() === 'local file') return '';
+  if (!track?.album) return '';
+  const cached = albumTagIds.get(track);
+  if (cached && cached.album === track.album && cached.artist === track.artist) return cached.id;
+
+  const name = track.album.trim();
   const artist = track.artist?.trim() || 'Unknown Artist';
-  return JSON.stringify([name.toLocaleLowerCase(), artist.toLocaleLowerCase()]);
+  const id = !name || name.toLowerCase() === 'local file'
+    ? ''
+    : JSON.stringify([name.toLocaleLowerCase(), artist.toLocaleLowerCase()]);
+  albumTagIds.set(track, { album: track.album, artist: track.artist, id });
+  return id;
+}
+
+function orderAlbumTracks(tracks, savedOrder) {
+  if (tracks.length < 2) return tracks;
+  if (Array.isArray(savedOrder) && savedOrder.length) {
+    const rank = new Map(savedOrder.map((id, index) => [id, index]));
+    const last = savedOrder.length;
+    return tracks.sort((a, b) => (rank.get(a.id) ?? last) - (rank.get(b.id) ?? last));
+  }
+  if (!tracks.some(t => t.discNumber != null || t.trackNumber != null)) return tracks;
+
+  // Stable sort keeps import order for equal or missing numbers.
+  return tracks.map(track => {
+    const disc = Number.parseInt(track.discNumber, 10);
+    const number = Number.parseInt(track.trackNumber, 10);
+    return {
+      track,
+      disc: Number.isFinite(disc) ? disc : 1,
+      number: Number.isFinite(number) ? number : Number.MAX_SAFE_INTEGER
+    };
+  }).sort((a, b) => a.disc - b.disc || a.number - b.number).map(item => item.track);
 }
 
 function readAlbumCollection(value) {
@@ -101,90 +200,64 @@ function readAlbumCollection(value) {
   };
 }
 
-import { BackupProgress } from './backup-progress.js';
-import { StorageManager } from './storage.js';
-import { AudioPlayer } from './audio-player.js';
-import { WebAudioPlayer } from './web-audio-player.js';
-import { NativeMusicStorage } from './native-storage.js';
-import {
-  buildTrackSearchText,
-  escapeHtml,
-  formatBytes,
-  formatTime,
-  formatTotalTime,
-  getTrackFolderName
-} from './utils.js';
-
-function showAuraDialog(message, { confirm = false, title = 'AuraSound' } = {}) {
-  return new Promise((resolve) => {
-    const previous = document.getElementById('aura-native-dialog-overlay');
-    if (previous?._auraFinish) { previous._auraFinish(false); previous.remove(); }
-    else previous?.remove();
-
-    const overlay = document.createElement('div');
-    overlay.id = 'aura-native-dialog-overlay';
-    overlay.className = 'aura-native-dialog-overlay';
-    overlay.innerHTML = `
-      <section class="aura-native-dialog" role="alertdialog" aria-modal="true" aria-labelledby="aura-native-dialog-title" aria-describedby="aura-native-dialog-message">
-        <div class="aura-native-dialog-mark"><span class="material-symbols-rounded">${confirm ? 'help' : 'graphic_eq'}</span></div>
-        <h2 id="aura-native-dialog-title"></h2>
-        <p id="aura-native-dialog-message"></p>
-        <div class="aura-native-dialog-actions">
-          ${confirm ? '<button type="button" class="aura-native-dialog-cancel">취소</button>' : ''}
-          <button type="button" class="aura-native-dialog-accept">${confirm ? '확인' : '확인'}</button>
-        </div>
-      </section>`;
-    overlay.querySelector('#aura-native-dialog-title').textContent = title;
-    overlay.querySelector('#aura-native-dialog-message').textContent = String(message ?? '');
-
-    const finish = (result) => {
-      overlay.classList.remove('visible');
-      window.setTimeout(() => overlay.remove(), 160);
-      document.removeEventListener('keydown', onKeyDown, true);
-      resolve(result);
-    };
-    overlay._auraFinish = finish;
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        finish(false);
-      } else if (event.key === 'Enter' && !confirm) {
-        event.preventDefault();
-        finish(true);
-      }
-    };
-    overlay.addEventListener('click', (event) => {
-      if (event.target === overlay && confirm) finish(false);
-    });
-    overlay.querySelector('.aura-native-dialog-accept').addEventListener('click', () => finish(true));
-    overlay.querySelector('.aura-native-dialog-cancel')?.addEventListener('click', () => finish(false));
-    document.addEventListener('keydown', onKeyDown, true);
-    document.body.appendChild(overlay);
-    requestAnimationFrame(() => {
-      overlay.classList.add('visible');
-      overlay.querySelector('.aura-native-dialog-accept')?.focus();
-    });
+window.alert = message => {
+  const previous = document.getElementById('aura-native-dialog-overlay');
+  previous?._dismiss();
+  const overlay = document.createElement('div');
+  overlay.id = 'aura-native-dialog-overlay';
+  overlay.className = 'aura-native-dialog-overlay';
+  overlay.innerHTML = `
+    <section class="aura-native-dialog" role="alertdialog" aria-modal="true" aria-labelledby="aura-native-dialog-title" aria-describedby="aura-native-dialog-message">
+      <div class="aura-native-dialog-mark"><span class="material-symbols-rounded">graphic_eq</span></div>
+      <h2 id="aura-native-dialog-title">AuraSound</h2>
+      <p id="aura-native-dialog-message"></p>
+      <div class="aura-native-dialog-actions">
+        <button type="button" class="aura-native-dialog-accept">확인</button>
+      </div>
+    </section>`;
+  overlay.querySelector('p').textContent = String(message ?? '');
+  const dismiss = () => {
+    document.removeEventListener('keydown', onKeyDown, true);
+    overlay.classList.remove('visible');
+    overlay.removeAttribute('id');
+    setTimeout(() => overlay.remove(), 160);
+  };
+  const onKeyDown = event => {
+    if (event.key !== 'Escape' && event.key !== 'Enter') return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss();
+  };
+  overlay._dismiss = dismiss;
+  const button = overlay.querySelector('button');
+  button.onclick = dismiss;
+  document.addEventListener('keydown', onKeyDown, true);
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => {
+    if (!overlay.id) return;
+    overlay.classList.add('visible');
+    button.focus();
   });
-}
-
-window.alert = (message) => { void showAuraDialog(message); };
+};
 
 class App {
   constructor() {
     this.browserAudio = !NativeMusicStorage.isAvailable() && typeof window.Audio === 'function';
     this.storage = new StorageManager({ browserAudio: this.browserAudio });
-    this.player = this.browserAudio
-      ? new WebAudioPlayer(id => this.storage.getBrowserAudioFile(id))
-      : new AudioPlayer();
+    this.player = this.browserAudio ? new WebAudioPlayer(id => this.storage.getBrowserAudioFile(id)) : new AudioPlayer();
     if (this.browserAudio) {
-      this.player.on('ended', id => window.__auraSoundNativeAction('ended', id));
+      this.player.on('ended', id => {
+        if (!this.queueSheet?.consumeTrackEnd()) window.__auraSoundNativeAction('ended', id);
+      });
       this.player.on('playbackerror', error => {
-        alert(error.name === 'NotAllowedError'
-          ? '브라우저에서 재생을 시작하지 못했습니다. 재생 버튼을 다시 눌러 주세요.'
-          : '이 음악 파일을 재생할 수 없습니다. 파일이 저장되어 있는지와 브라우저가 지원하는 형식인지 확인해 주세요.');
+        alert(
+          error.name === 'NotAllowedError'
+            ? '브라우저에서 재생을 시작하지 못했습니다. 재생 버튼을 다시 눌러 주세요.'
+            : '이 음악 파일을 재생할 수 없습니다. 파일이 저장되어 있는지와 브라우저가 지원하는 형식인지 확인해 주세요.'
+        );
       });
     }
+    this.playbackRequest = 0;
     this.backupProgress = new BackupProgress();
     this.overlayStack = [];
     this.coverIconResizeObserver = null;
@@ -193,6 +266,9 @@ class App {
     this.lastPlaybackPositionPersistAt = 0;
     this.localStorageObjectCache = new Map();
     this.albumReleases = new Map();
+    this.artistDetails = new Map();
+    this.libraryPreferences = { name: '나', pins: [], members: new Set() };
+    this.shortcutHistory = new Map();
     this.albumCollections = new Map();
 
     this.state = {
@@ -227,13 +303,12 @@ class App {
 
       artistDetailId: null,
       albumDetailId: null,
-      folderDetailId: null,
+
 
       playlistSortMode: 'default',
       artistSortMode: 'default',
+      albumSortMode: 'default',
 
-      selectionMode: false,
-      selectedTrackIds: new Set(),
 
       settings: {
         theme: 'dark'
@@ -243,21 +318,16 @@ class App {
     this.sortOptions = {
       recent_desc: '최근',
       addedAt_desc: '최근 추가순',
-      title_asc: '알파벳 순'
+      title_asc: '알파벳 순',
+      creator_asc: '크리에이터 순'
     };
 
-    this.playlistSortOptions = {
-      default: '기본순 (사용자 지정)',
-      recent_desc: '최근',
-      addedAt_desc: '최근 추가순',
-      title_asc: '알파벳 순'
-    };
-
-    this.artistSortOptions = {
-      default: '기본순 (사용자 지정)',
-      recent_desc: '최근',
-      addedAt_desc: '최근 추가순',
-      title_asc: '알파벳 순'
+    this.collectionSortOptions = {
+      default: '맞춤형 순서',
+      title_asc: '제목',
+      artist_asc: '아티스트',
+      album_asc: '앨범',
+      addedAt_desc: '최근 추가됨'
     };
   }
 
@@ -265,10 +335,7 @@ class App {
     this.initCoverIconSizing();
     await this.storage.init();
 
-    [this.state.tracks, this.state.playlists] = await Promise.all([
-      this.storage.getAllTracks(),
-      this.storage.getAllPlaylists()
-    ]);
+    [this.state.tracks, this.state.playlists] = await Promise.all([this.storage.getAllTracks(), this.storage.getAllPlaylists()]);
 
     this.migrateTrackData();
     await this.migratePlaylistData();
@@ -277,30 +344,29 @@ class App {
 
     const savedState = new Map((await this.storage.getAllState()).map(entry => [entry.key, entry.value]));
     for (const [key, value] of savedState) {
-      if (key.startsWith(ALBUM_RELEASE_PREFIX)) this.albumReleases.set(key.slice(ALBUM_RELEASE_PREFIX.length), albumReleaseInfo(value));
+      this.readCollectionPreference(key, value);
+      if (key.startsWith(ALBUM_RELEASE_PREFIX))
+        this.albumReleases.set(key.slice(ALBUM_RELEASE_PREFIX.length), albumReleaseInfo(value));
       if (key.startsWith(ALBUM_COLLECTION_PREFIX)) {
         const record = readAlbumCollection(value);
         if (record) this.albumCollections.set(key.slice(ALBUM_COLLECTION_PREFIX.length), record);
       }
     }
-    const getSavedState = key => savedState.has(key) ? savedState.get(key) : null;
+    const getSavedState = key => (savedState.has(key) ? savedState.get(key) : null);
 
     this.setTheme(getSavedState('theme'));
 
-    const savedVolume =
-      getSavedState('volume');
+    const savedVolume = getSavedState('volume');
 
-    const vol =
-      savedVolume !== null
-        ? savedVolume
-        : 15;
+    const vol = savedVolume !== null ? savedVolume : 15;
 
     this.player.setVolume(vol);
 
-    document.getElementById('volume-bar').value = vol;
+    const volumeBar = document.getElementById('volume-bar');
+    volumeBar.value = vol;
+    volumeBar.style.setProperty('--volume-progress', volumeBar.value + '%');
 
-    const savedViewMode =
-      getSavedState('viewMode');
+    const savedViewMode = getSavedState('viewMode');
 
     if (savedViewMode) {
       this.state.activeViewMode = savedViewMode;
@@ -308,26 +374,23 @@ class App {
 
     this.applyViewModeUI();
 
-    const savedSort =
-      getSavedState('activeSort');
+    const savedSort = getSavedState('activeSort');
 
     if (savedSort) {
       this.state.activeSort = savedSort === 'artist_asc' ? 'title_asc' : savedSort;
     }
-    if (!['recent_desc', 'addedAt_desc', 'title_asc'].includes(this.state.activeSort)) {
+    if (!Object.hasOwn(this.sortOptions, this.state.activeSort)) {
       this.state.activeSort = 'addedAt_desc';
     }
     this.state.librarySortMode = this.state.activeSort;
 
-    const savedRepeat =
-      getSavedState('repeatMode');
+    const savedRepeat = getSavedState('repeatMode');
 
     if (savedRepeat) {
       this.state.repeatMode = savedRepeat;
     }
 
-    const savedShuffle =
-      getSavedState('isShuffle');
+    const savedShuffle = getSavedState('isShuffle');
 
     if (savedShuffle !== null) {
       this.state.isShuffle = savedShuffle;
@@ -338,11 +401,9 @@ class App {
     this.setupMarqueeObserver();
     this.setupSwipeDismissals();
 
-    const lastTrackId =
-      getSavedState('lastTrackId');
+    const lastTrackId = getSavedState('lastTrackId');
 
-    const savedPlaybackPosition =
-      getSavedState('lastPlaybackPosition');
+    const savedPlaybackPosition = getSavedState('lastPlaybackPosition');
 
     let restoredPlaybackPosition = Number.isFinite(Number(savedPlaybackPosition))
       ? Math.max(0, Number(savedPlaybackPosition))
@@ -363,25 +424,22 @@ class App {
 
     this.state.currentPlaybackPosition = restoredPlaybackPosition;
 
-    const savedQueue =
-      getSavedState('queue');
+    const savedQueue = getSavedState('queue');
 
-    const savedQueueIdx =
-      getSavedState('queueIndex');
+    const savedQueueIdx = getSavedState('queueIndex');
 
-    const savedPlaybackContext =
-      getSavedState('sourcePlaylist');
+    const savedPlaybackContext = getSavedState('sourcePlaylist');
 
+    if (Array.isArray(savedQueue)) {
+      // Reuse the library records so playing a restored duplicate cannot overwrite newer edits or counts.
+      this.state.queue = savedQueue.map(track => this.getTrackById(track.id) || track);
+    }
+    if (this.state.isShuffle) {
+      Object.assign(this, restoreShuffleOrder(this.state.queue, getSavedState('shuffleSource'), getSavedState('shufflePositions')));
+    }
     if (lastTrackId) {
       this.state.currentTrackId = lastTrackId;
-
-      if (savedQueue) {
-        this.state.queue = savedQueue;
-      }
-
-      if (savedQueueIdx !== null) {
-        this.state.queueIndex = savedQueueIdx;
-      }
+      if (Number.isInteger(savedQueueIdx)) this.state.queueIndex = savedQueueIdx;
 
       if (savedPlaybackContext) {
         const currentForContext = this.getCurrentTrack();
@@ -391,14 +449,9 @@ class App {
       const track = this.getCurrentTrack();
 
       if (track) {
-        await this.player.loadTrack(
-          track,
-          this.state.currentPlaybackPosition,
-          { skipNativeLoad: true }
-        );
+        await this.player.loadTrack(track, this.state.currentPlaybackPosition, { skipNativeLoad: true });
         this.syncNativeQueue();
         this.sendNativeMessage('repeat', { mode: this.state.repeatMode });
-        this.sendNativeMessage('shuffle', { enabled: this.state.isShuffle });
 
         this.updatePlayerUI(track);
         this.updateMediaSession(track);
@@ -421,68 +474,114 @@ class App {
     await this.storage.savePlaybackState(trackId, numericPosition);
   }
 
-  syncNativeQueue() {
-    let nativeQueue = [...this.state.queue];
+  queueStateEntries() {
+    const { queue, queueIndex, isShuffle } = this.state;
+    return [
+      { key: 'queue', value: queue },
+      { key: 'queueIndex', value: queueIndex },
+      { key: 'isShuffle', value: isShuffle },
+      { key: 'shuffleSource', value: isShuffle ? this.shuffleSource : null },
+      { key: 'shufflePositions', value: isShuffle ? this.shufflePositions : null }
+    ];
+  }
+
+  async appendToQueue(tracks) {
+    if (!tracks.length) return;
+    const { queue, isShuffle } = this.state;
+    if (isShuffle) {
+      this.shuffleSource = this.shuffleSource.concat(tracks.map(track => track.id));
+      this.shufflePositions = this.shufflePositions.concat(tracks.map((_, i) => queue.length + i));
+    }
+    this.state.queue = queue.concat(tracks);
+    this.syncNativeQueue();
+    this.refreshQueueIfOpen();
+    await this.storage.saveStateEntries(this.queueStateEntries());
+  }
+
+  async editUpcomingQueue(indices) {
+    const { queue, queueIndex, isShuffle } = this.state;
+    const split = queueIndex + 1;
+    const next = queue.slice(0, split).concat(indices.map(i => queue[i]));
+    if (isShuffle) {
+      const positions = this.shufflePositions;
+      const kept = positions.slice(0, split).concat(indices.map(i => positions[i]));
+      Object.assign(this, restoreShuffleOrder(next, this.shuffleSource, kept));
+    }
+    this.state.queue = next;
+    this.syncNativeQueue();
+    await this.storage.saveStateEntries(this.queueStateEntries());
+  }
+
+  syncNativeQueue({ restart = false } = {}) {
+    let nativeQueue = this.state.queue;
     let nativeIndex = this.state.queueIndex;
     const currentTrack = this.getCurrentTrack();
-    const artworkLookup = this.buildArtworkLookup();
 
-    const currentIndex = currentTrack ? nativeQueue.findIndex(track => track.id === currentTrack.id) : -1;
+    const currentIndex =
+      currentTrack && nativeQueue[nativeIndex]?.id === currentTrack.id
+        ? nativeIndex
+        : nativeQueue.findIndex(track => track.id === currentTrack?.id);
     if (currentTrack && currentIndex < 0) {
-      nativeQueue.unshift(currentTrack);
-      nativeIndex = 0;
-    } else if (currentTrack) {
-      if (currentIndex >= 0) {
-        nativeIndex = currentIndex;
-        this.state.queueIndex = currentIndex;
+      if (this.state.isShuffle) {
+        this.shuffleSource = [currentTrack.id, ...this.shuffleSource];
+        this.shufflePositions = [0, ...this.shufflePositions.map(p => p + 1)];
       }
+      nativeQueue = [currentTrack, ...nativeQueue];
+      this.state.queue = nativeQueue;
+      this.state.queueIndex = nativeIndex = 0;
+    } else if (currentTrack) {
+      this.state.queueIndex = nativeIndex = currentIndex;
     }
 
     this.sendNativeMessage('queue', {
-      items: nativeQueue.map(track => ({
-        trackId: track.id,
-        title: track.title || 'AuraSound',
-        artist: track.artist || '',
-        album: this.trackAlbumName(track, this.state.playbackContext),
-        artworkData: this.getTrackArtworkData(track, artworkLookup, this.state.playbackContext),
-        filePath: track.filePath || ''
-      })),
+      items: this.nativeQueueItems(nativeQueue),
       index: nativeIndex,
       currentTrackId: currentTrack?.id || '',
       repeatMode: this.state.repeatMode,
-      shuffle: this.state.isShuffle,
-      position: this.state.currentPlaybackPosition
+      shuffle: false,
+      restart,
+      position: restart ? 0 : this.state.currentPlaybackPosition
+    });
+  }
+
+  nativeQueueItems(queue) {
+    const context = this.state.playbackContext;
+    const lookup = this.buildArtworkLookup();
+    // References are local to this message. The legacy Android bridge needs inline covers.
+    const covers = typeof window.AuraSoundNative?.postMessage === 'function' ? new Map() : null;
+    return queue.map((track, index) => {
+      const item = {
+        trackId: track.id,
+        title: track.title || 'AuraSound',
+        artist: track.artist || '',
+        album: this.trackAlbumName(track, context),
+        filePath: track.filePath || ''
+      };
+      const artwork = this.getTrackArtworkData(track, lookup, context);
+      const first = covers?.get(artwork);
+      if (first !== undefined) {
+        item.artworkIndex = first;
+      } else {
+        item.artworkData = artwork;
+        if (artwork) covers?.set(artwork, index);
+      }
+      return item;
     });
   }
 
   sendNativeMessage(type, payload = {}) {
-    const message =
-      JSON.stringify({
-        type,
-        ...payload
-      });
-
     try {
-      if (
-        window.AuraSoundNative &&
-        typeof window.AuraSoundNative.postMessage === 'function'
-      ) {
-        window.AuraSoundNative.postMessage(message);
+      if (typeof window.AuraSoundNative?.postMessage === 'function') {
+        window.AuraSoundNative.postMessage(JSON.stringify({ type, ...payload }));
         return true;
       }
 
-      if (
-        window.Android &&
-        typeof window.Android.handleMediaEvent === 'function'
-      ) {
-        window.Android.handleMediaEvent(message);
+      if (typeof window.Android?.handleMediaEvent === 'function') {
+        window.Android.handleMediaEvent(JSON.stringify({ type, ...payload }));
         return true;
       }
     } catch (err) {
-      console.warn(
-        '[AuraSound Native Bridge]',
-        err
-      );
+      console.warn('[AuraSound Native Bridge]', err);
     }
 
     return false;
@@ -495,7 +594,6 @@ class App {
     document.documentElement.setAttribute('data-theme', 'dark');
   }
 
-
   bindEvents() {
     const updateHoverInput = event => {
       const hovering = event.pointerType === 'mouse' || (event.pointerType === 'pen' && event.buttons === 0);
@@ -504,17 +602,24 @@ class App {
     for (const type of ['pointerover', 'pointerdown', 'pointermove']) {
       document.addEventListener(type, updateHoverInput, { capture: true, passive: true });
     }
-    document
-      .querySelectorAll('.nav-btn[data-target-view]')
-      .forEach(btn => {
-        btn.addEventListener(
-          'click',
-          e => {
-            this.closeCreateMenu();
-            this.switchView(e.currentTarget.dataset.targetView);
-          }
-        );
+    document.querySelectorAll('.nav-btn[data-target-view]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        this.closeCreateMenu();
+        const target = e.currentTarget.dataset.targetView;
+        if (target === 'search' && this.state.activeView === 'search') {
+          document.getElementById('global-search').focus();
+          return;
+        }
+        if (target === 'home' && this.state.activeView === 'home') {
+          document.getElementById('content-area').scrollTo({
+            top: 0,
+            behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+          });
+          return;
+        }
+        this.switchView(target);
       });
+    });
 
     document.getElementById('btn-profile')?.addEventListener('click', () => this.openProfileDrawer());
     document.getElementById('btn-close-profile-drawer')?.addEventListener('click', () => this.closeProfileDrawer());
@@ -536,13 +641,13 @@ class App {
     document.getElementById('btn-library-add')?.addEventListener('click', () => {
       document.getElementById('library-add-sheet-overlay').classList.add('active');
     });
-    for (const [prefix, close, duration] of [
-      ['btn-create-', () => this.closeCreateMenu(), 220],
-      ['btn-library-add-', () => this.closeOverlayWithAnimation('library-add-sheet-overlay'), 290]
+    for (const [prefix, close] of [
+      ['btn-create-', () => this.closeCreateMenu()],
+      ['btn-library-add-', () => this.closeOverlayWithAnimation('library-add-sheet-overlay')]
     ]) {
       document.getElementById(prefix + 'playlist')?.addEventListener('click', () => {
         close();
-        window.setTimeout(() => this.openCreatePlaylistModal(), duration);
+        this.openCreatePlaylistModal();
       });
       document.getElementById(prefix + 'music')?.addEventListener('click', () => {
         close();
@@ -550,7 +655,7 @@ class App {
       });
       document.getElementById(prefix + 'album')?.addEventListener('click', () => {
         close();
-        window.setTimeout(() => this.openCreateAlbumModal(), duration);
+        this.openCreateAlbumModal();
       });
       document.getElementById(prefix + 'import')?.addEventListener('click', () => {
         close();
@@ -563,37 +668,17 @@ class App {
       button.addEventListener('click', () => this.navigateBackFromDetail());
     });
 
-    document
-      .getElementById('btn-modal-cancel')
-      .addEventListener('click', () => {
-        document.getElementById('modal-overlay')?.classList.remove('active');
-        this.sendNativeMessage('overlay', { open: false, type: 'modal' });
-      });
+    document.getElementById('btn-modal-cancel').addEventListener('click', () => this.closeMusicImport());
 
-    document
-      .getElementById('audio-file-input')
-      .addEventListener(
-        'change',
-        e => this.handleFileImport(e)
-      );
+    document.getElementById('audio-file-input').addEventListener('change', e => this.handleFileImport(e));
 
-    document
-      .getElementById('btn-export-backup')
-      .addEventListener('click', () => this.exportBackup());
+    document.getElementById('btn-export-backup').addEventListener('click', () => this.exportBackup());
 
-    document
-      .getElementById('btn-import-backup')
-      .addEventListener('click', () => this.importBackup());
+    document.getElementById('btn-import-backup').addEventListener('click', () => this.importBackup());
 
-    const libSearchInput =
-      document.getElementById(
-        'library-search-input'
-      );
+    const libSearchInput = document.getElementById('library-search-input');
 
-    const libClearBtn =
-      document.getElementById(
-        'btn-clear-lib-search'
-      );
+    const libClearBtn = document.getElementById('btn-clear-lib-search');
 
     document.getElementById('btn-library-search')?.addEventListener('click', event => {
       const box = document.getElementById('library-search-box');
@@ -607,54 +692,20 @@ class App {
       }
     });
 
-    libSearchInput.addEventListener(
-      'input',
-      e => {
-        libClearBtn.classList.toggle(
-          'hidden',
-          !e.target.value
-        );
+    libSearchInput.addEventListener('input', e => {
+      libClearBtn.classList.toggle('hidden', !e.target.value);
 
-        this.renderLibrary(
-          e.target.value
-        );
-      }
-    );
+      this.renderLibrary(e.target.value);
+    });
 
-    libClearBtn.addEventListener(
-      'click',
-      () => {
-        libSearchInput.value = '';
-        libClearBtn.classList.add('hidden');
+    libClearBtn.addEventListener('click', () => {
+      libSearchInput.value = '';
+      libClearBtn.classList.add('hidden');
 
-        this.renderLibrary('');
-      }
-    );
+      this.renderLibrary('');
+    });
 
-    document
-      .querySelectorAll('.chip-filter')
-      .forEach(chip => {
-        chip.addEventListener(
-          'click',
-          e => {
-            const filterButton = e.currentTarget;
-            document
-              .querySelectorAll('.chip-filter')
-              .forEach(c =>
-                c.classList.remove('active')
-              );
-
-            filterButton.classList.add('active');
-
-            this.state.activeFilter =
-              filterButton.dataset.filter;
-
-            this.renderLibrary(
-              libSearchInput.value
-            );
-          }
-        );
-      });
+    this.browse = bindBrowse(this);
 
     this.bindDetailSearch('playlist-search-input', 'btn-clear-playlist-search', query => {
       if (this.state.activePlaylistId) {
@@ -662,25 +713,16 @@ class App {
       }
     });
     this.bindCollectionDetailScroll();
+    this.bindPlaylistSelection();
 
-    document
-      .getElementById('btn-open-sort')
-      .addEventListener(
-        'click',
-        () => this.openSortSheet('library')
-      );
+    document.getElementById('btn-open-sort').addEventListener('click', () => this.openSortSheet('library'));
 
-    document
-      .getElementById('btn-open-pl-sort')
-      .addEventListener(
-        'click',
-        () => this.openSortSheet('playlist')
-      );
+    document.getElementById('btn-open-pl-sort').addEventListener('click', () => this.openSortSheet('playlist'));
 
     const playlistTools = {
-      'btn-detail-pl-add': playlist => this.modalAddMusicToPlaylist(playlist),
-      'btn-detail-pl-edit': playlist => this.modalEditPlaylist(playlist),
-      'btn-detail-pl-info': playlist => this.modalEditPlaylistName(playlist)
+      'btn-detail-pl-add': playlist => this.openPlaylistWorkspace(playlist, 'add'),
+      'btn-detail-pl-edit': playlist => this.openPlaylistWorkspace(playlist, 'edit'),
+      'btn-detail-pl-info': playlist => this.openPlaylistDetailsEditor(playlist)
     };
     for (const [id, open] of Object.entries(playlistTools)) {
       document.getElementById(id)?.addEventListener('click', () => {
@@ -693,46 +735,50 @@ class App {
       this.setViewMode(this.state.activeViewMode === 'grid' ? 'list' : 'grid');
     });
 
-    document
-      .getElementById('btn-select')
-      .addEventListener(
-        'click',
-        () => this.toggleSelectionMode()
-      );
 
-    document
-      .getElementById('mini-player-clickable')
-      .addEventListener(
-        'click',
-        () => this.openFullPlayer()
-      );
+    document.getElementById('mini-player-clickable').addEventListener('click', () => this.openFullPlayer());
 
-    document
-      .getElementById('btn-close-full-player')
-      .addEventListener(
-        'click',
-        () => this.closeFullPlayer()
-      );
+    document.getElementById('btn-close-full-player').addEventListener('click', () => this.closeFullPlayer());
 
-    for (const id of ['btn-mini-more', 'btn-full-more']) {
-      document.getElementById(id)?.addEventListener('click', event => {
-        event.stopPropagation();
-        const current = this.getCurrentTrack();
-        if (current) this.openTrackContextMenu(current);
-      });
-    }
-
-    document.getElementById('mini-output').addEventListener('click', () => window.AuraSoundNative?.openAudioOutput?.());
+    document.getElementById('btn-full-more').addEventListener('click', () => {
+      const current = this.getCurrentTrack();
+      if (current) this.openTrackContextMenu(current);
+    });
+    this.outputs = bindOutputs(this);
+    bindPlayerTools(this);
     window.AuraSoundNative?.requestAudioOutput?.();
     const playerLayout = window.matchMedia(SPLIT_PLAYER_QUERY);
     const fullPlayer = document.getElementById('full-player');
+    this.dockMotion = createDockMotion(fullPlayer, playerLayout);
+    this.resetPlayerGesture = bindPlayerDismiss(fullPlayer, this.dockMotion, () => this.closeFullPlayer());
     document.getElementById('btn-expand-player').addEventListener('click', () => {
       if (playerLayout.matches && fullPlayer.classList.contains('active') && !fullPlayer.classList.contains('is-dismissing')) {
         this.setPlayerExpanded(!fullPlayer.classList.contains('player-expanded'));
       }
     });
-    playerLayout.addEventListener('change', () => {
+    document.getElementById('full-artist-card').addEventListener('click', () => {
+      const artist = this.getCurrentTrack()?.artist;
+      if (!artist) return;
+      this.closeFullPlayer();
+      this.openArtistDetail(artist);
+    });
+    const syncPlayerLayout = () => {
+      if (fullPlayer.classList.contains('is-dismissing')) return;
+      const expanded = fullPlayer.classList.contains('player-expanded');
+      if (fullPlayer.classList.contains('active') && !expanded && !playerLayout.matches) {
+        this.restoreDock = true;
+        fullPlayer.classList.remove('active', 'is-opening');
+      } else if (this.restoreDock && playerLayout.matches) {
+        this.restoreDock = false;
+        if (this.getCurrentTrack()) fullPlayer.classList.add('active');
+      } else {
+        return;
+      }
       this.setPlayerExpanded(false);
+    };
+    playerLayout.addEventListener('change', syncPlayerLayout);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) syncPlayerLayout();
     });
     fullPlayer.addEventListener('transitionend', event => {
       if (event.target === fullPlayer && event.propertyName === 'width') this.safeApplyMarquee();
@@ -743,74 +789,28 @@ class App {
       this.player.togglePlay();
     };
 
-    document
-      .getElementById('btn-mini-play')
-      .addEventListener('click', toggle);
+    document.getElementById('btn-mini-play').addEventListener('click', toggle);
 
-    document
-      .getElementById('btn-full-play')
-      .addEventListener('click', toggle);
+    document.getElementById('btn-full-play').addEventListener('click', toggle);
 
-    document
-      .getElementById('btn-next')
-      .addEventListener(
-        'click',
-        () => this.playNext(true)
-      );
+    document.getElementById('btn-next').addEventListener('click', () => this.playNext(true));
 
-    document
-      .getElementById('btn-prev')
-      .addEventListener(
-        'click',
-        () => this.playPrev()
-      );
+    document.getElementById('btn-prev').addEventListener('click', () => this.playPrev());
 
-    document
-      .getElementById('btn-shuffle')
-      .addEventListener(
-        'click',
-        () => this.toggleShuffle()
-      );
+    document.getElementById('btn-shuffle').addEventListener('click', () => this.toggleShuffle());
 
-    document
-      .getElementById('btn-repeat')
-      .addEventListener(
-        'click',
-        () => this.toggleRepeat()
-      );
+    document.getElementById('btn-repeat').addEventListener('click', () => this.toggleRepeat());
 
-    document
-      .getElementById('full-seek-bar')
-      .addEventListener(
-        'input',
-        e => this.player.seek(e.target.value)
-      );
+    document.getElementById('full-seek-bar').addEventListener('input', e => this.player.seek(e.target.value));
 
-    document
-      .getElementById('volume-bar')
-      .addEventListener(
-        'input',
-        e => {
-          const vol = e.target.value;
+    document.getElementById('volume-bar').addEventListener('input', e => {
+      const vol = e.target.value;
+      e.target.style.setProperty('--volume-progress', vol + '%');
 
-          this.player.setVolume(vol);
+      this.player.setVolume(vol);
 
-          this.storage.saveStateKey(
-            'volume',
-            vol
-          );
-        }
-      );
-
-    document
-      .getElementById('btn-speed-toggle')
-      .addEventListener(
-        'click',
-        e => {
-          e.target.textContent =
-            `${this.player.cycleSpeed().toFixed(1)}x`;
-        }
-      );
+      this.storage.saveStateKey('volume', vol);
+    });
 
     let timeUiFrame = 0;
     let lastMediaPositionUpdate = 0;
@@ -820,119 +820,81 @@ class App {
     const currentLabel = document.getElementById('time-current');
     const durationLabel = document.getElementById('time-duration');
 
-    this.player.on(
-      'timeupdate',
-      ({ currentTime, duration }) => {
-        const pct = duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
-        latestTimeUiState = { currentTime, duration, pct };
+    this.player.on('timeupdate', ({ currentTime, duration }) => {
+      const pct = duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
+      latestTimeUiState = { currentTime, duration, pct };
 
-        if (!timeUiFrame) {
-          timeUiFrame = requestAnimationFrame(() => {
-            timeUiFrame = 0;
-            const latest = latestTimeUiState;
-            if (!latest) return;
+      if (!timeUiFrame) {
+        timeUiFrame = requestAnimationFrame(() => {
+          timeUiFrame = 0;
+          const latest = latestTimeUiState;
+          if (!latest) return;
 
-            if (seekBar) {
-              seekBar.value = latest.pct;
-              seekBar.style.setProperty('--seek-progress', `${latest.pct}%`);
-            }
-            if (progress) progress.style.setProperty('--mini-progress', String(latest.pct / 100));
-            const currentText = formatTime(latest.currentTime);
-            const durationText = formatTime(latest.duration);
-            if (currentLabel && currentLabel.textContent !== currentText) currentLabel.textContent = currentText;
-            if (durationLabel && durationLabel.textContent !== durationText) durationLabel.textContent = durationText;
-          });
-        }
-
-        const now = performance.now();
-        this.state.currentPlaybackPosition = Math.max(0, currentTime);
-
-        if (
-          now - this.lastPlaybackPositionPersistAt >= 1000 &&
-          this.state.currentTrackId
-        ) {
-          void this.persistPlaybackPosition(currentTime);
-        }
-
-        if (
-          duration > 0 && now - lastMediaPositionUpdate >= 500 &&
-          !window.AuraSoundNative &&
-          'mediaSession' in navigator &&
-          'setPositionState' in navigator.mediaSession
-        ) {
-          lastMediaPositionUpdate = now;
-          try {
-            navigator.mediaSession.setPositionState({
-              duration,
-              playbackRate: this.player.audio.playbackRate || 1,
-              position: Math.min(currentTime, duration)
-            });
-          } catch (_) {}
-        }
-      }
-    );
-
-    this.player.on(
-      'loadedmetadata',
-      duration => {
-        document
-          .getElementById('time-duration')
-          .textContent =
-          formatTime(duration);
-
-        if (this.state.currentTrackId) {
-          const track =
-            this.getCurrentTrack();
-
-          if (
-            track &&
-            track.duration !== duration
-          ) {
-            track.duration = duration;
-
-            this.storage.saveTrack(track);
+          if (seekBar) {
+            seekBar.value = latest.pct;
+            seekBar.style.setProperty('--seek-progress', `${latest.pct}%`);
           }
+          if (progress) progress.style.setProperty('--mini-progress', String(latest.pct / 100));
+          const currentText = formatTime(latest.currentTime);
+          const durationText = formatTime(latest.duration);
+          if (currentLabel && currentLabel.textContent !== currentText) currentLabel.textContent = currentText;
+          if (durationLabel && durationLabel.textContent !== durationText) durationLabel.textContent = durationText;
+        });
+      }
+
+      const now = performance.now();
+      this.state.currentPlaybackPosition = Math.max(0, currentTime);
+
+      if (now - this.lastPlaybackPositionPersistAt >= 1000 && this.state.currentTrackId) {
+        void this.persistPlaybackPosition(currentTime);
+      }
+
+      if (duration > 0 && now - lastMediaPositionUpdate >= 500) {
+        lastMediaPositionUpdate = now;
+        this.updateMediaPosition(currentTime, duration);
+      }
+    });
+
+    this.player.on('loadedmetadata', duration => {
+      document.getElementById('time-duration').textContent = formatTime(duration);
+
+      if (this.state.currentTrackId) {
+        const track = this.getCurrentTrack();
+
+        if (track && track.duration !== duration) {
+          track.duration = duration;
+
+          this.storage.saveTrack(track);
         }
       }
-    );
+    });
 
-    this.player.on(
-      'playstate',
-      isPlaying => {
-        this.state.isPlaying = isPlaying;
+    this.player.on('playstate', isPlaying => {
+      this.state.isPlaying = isPlaying;
 
-        const icon =
-          isPlaying
-            ? 'pause'
-            : 'play_arrow';
+      const miniPlay = document.getElementById('btn-mini-play');
+      miniPlay.querySelector('use').setAttribute('href', isPlaying ? '#icon-pause' : '#icon-play');
+      miniPlay.setAttribute('aria-label', isPlaying ? '일시정지' : '재생');
 
-        document
-          .querySelector('#btn-mini-play span')
-          .textContent = icon;
+      const fullPlay = document.getElementById('btn-full-play');
+      fullPlay.querySelector('use').setAttribute('href', isPlaying ? '#icon-pause' : '#icon-play');
+      fullPlay.setAttribute('aria-label', isPlaying ? '일시정지' : '재생');
 
-        document
-          .querySelector('#btn-full-play span')
-          .textContent = icon;
+      this.updatePlaylistPlayButton();
 
-        this.updatePlaylistPlayButton();
+      this.updateActiveTrackHighlights();
+      this.updateHomeNowPlayingIndicators();
 
-        this.updateActiveTrackHighlights();
-        this.updateHomeNowPlayingIndicators();
-
-        if (!isPlaying && this.state.currentTrackId) {
-          void this.persistPlaybackPosition(this.player.getCurrentTime());
-        }
-
-        const current =
-          this.getCurrentTrack();
-
-        if (current) {
-          this.updateMediaSession(current);
-        }
+      if (!isPlaying && this.state.currentTrackId) {
+        void this.persistPlaybackPosition(this.player.getCurrentTime());
       }
-    );
 
+      const current = this.getCurrentTrack();
 
+      if (current) {
+        this.updateMediaSession(current);
+      }
+    });
 
     document.querySelectorAll('.bottom-sheet-overlay').forEach(overlay => {
       const backdrop = document.createElement('div');
@@ -948,90 +910,32 @@ class App {
       backdrop.addEventListener('click', () => this.closeOverlayWithAnimation(overlay.id));
     });
     document.getElementById('modal-overlay').addEventListener('click', event => {
-      if (event.target === event.currentTarget && !this.musicImportInProgress) {
-        event.currentTarget.classList.remove('active');
+      if (event.target === event.currentTarget) this.closeMusicImport();
+    });
+
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (
+        this.dismissConfirmation ||
+        this.closeNameDialog ||
+        this.closeCollectionWorkspace ||
+        this._backFromCoverEditor ||
+        this.closeCollectionDetails ||
+        document.querySelector('.bottom-sheet-overlay.active, #modal-overlay.active, #profile-drawer-overlay.active')
+      ) {
+        event.preventDefault();
+        this.handleBackNavigation();
       }
     });
 
-    document.addEventListener(
-      'keydown',
-      e => {
-        if (e.key === 'Escape') {
-          if (this.musicImportInProgress) return;
-          document
-            .querySelectorAll('.active')
-            .forEach(el => {
-              if (
-                el.classList.contains(
-                  'bottom-sheet-overlay'
-                ) ||
-                el.classList.contains(
-                  'modal-overlay'
-                )
-              ) {
-                el.classList.remove('active');
-              }
-            });
-        }
-      }
-    );
+    this.queueSheet = bindQueueSheet(this);
+    document.getElementById('btn-open-queue').onclick = () => this.queueSheet.open();
 
-    document
-      .getElementById('btn-open-queue')
-      .addEventListener(
-        'click',
-        () => {
-          this.renderQueueSheet();
+    document.getElementById('btn-playlist-more').addEventListener('click', () => this.openPlaylistMenu());
 
-          document
-            .getElementById('queue-sheet-overlay')
-            .classList.add('active');
-        }
-      );
+    document.getElementById('btn-reset-data').addEventListener('click', () => this.resetAppData());
 
-    document
-      .getElementById('btn-playlist-more')
-      .addEventListener(
-        'click',
-        () => this.openPlaylistMenu()
-      );
-
-    document
-      .getElementById('btn-reset-data')
-      .addEventListener(
-        'click',
-        () => this.resetAppData()
-      );
-
-    window.addEventListener(
-      'resize',
-      () => this.safeApplyMarquee()
-    );
-
-    document
-      .getElementById('btn-clear-queue')
-      .addEventListener(
-        'click',
-        async () => {
-          this.state.queue = [];
-          this.state.queueIndex = -1;
-
-          await this.storage.saveStateKey(
-            'queue',
-            []
-          );
-
-          await this.storage.saveStateKey(
-            'queueIndex',
-            -1
-          );
-          this.syncNativeQueue();
-
-          this.renderQueueSheet();
-        }
-      );
-
-    this.setupQueueDragAndDrop();
+    window.addEventListener('resize', () => this.safeApplyMarquee());
   }
 
   async ensureTrackDurations() {
@@ -1058,10 +962,7 @@ class App {
     if (!blob && track.filePath && NativeMusicStorage.isAvailable()) {
       const duration = NativeMusicStorage.getDuration(track.filePath);
       if (duration > 0) return duration;
-      blob = await NativeMusicStorage.readAsBlob(
-        track.filePath,
-        track.fileType || 'audio/*'
-      );
+      blob = await NativeMusicStorage.readAsBlob(track.filePath, track.fileType || 'audio/*');
     }
 
     if (!blob) return 0;
@@ -1105,6 +1006,15 @@ class App {
     }
   }
 
+  getRecentQueries() {
+    try {
+      const terms = JSON.parse(localStorage.getItem('recentQueries'));
+      return Array.isArray(terms) ? terms.filter(term => typeof term === 'string' && term.trim()).slice(0, 12) : [];
+    } catch {
+      return [];
+    }
+  }
+
   async exportBackup() {
     if (!NativeMusicStorage.isAvailable() || typeof window.AuraSoundNative?.exportBackup !== 'function') {
       alert('이 기능은 AuraSound Android 앱에서 사용할 수 있습니다.');
@@ -1114,13 +1024,13 @@ class App {
     if (window.__auraSoundBackupBusy) return;
     window.__auraSoundBackupBusy = true;
     try {
-      const [tracks, playlists, appState] = await Promise.all([
+      const [tracks, playlists, appState, coverSources] = await Promise.all([
         this.storage.getAllTracks(),
         this.storage.getAllPlaylists(),
-        this.storage.getAllState()
+        this.storage.getAllState(),
+        this.storage.getAllCoverSources()
       ]);
-      if (!tracks.length && window.AuraSoundNative.listMusicFiles &&
-          JSON.parse(window.AuraSoundNative.listMusicFiles()).length) {
+      if (!tracks.length && window.AuraSoundNative.listMusicFiles && JSON.parse(window.AuraSoundNative.listMusicFiles()).length) {
         window.__auraSoundBackupBusy = false;
         alert('음악 폴더에 파일이 남아 있어 빈 백업을 저장할 수 없습니다. 기존 백업을 보관해 주세요.');
         return;
@@ -1130,14 +1040,40 @@ class App {
         backupFile: `${String(index + 1).padStart(4, '0')}_${(track.id || `track_${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_')}_${(track.fileName || 'audio').replace(/[^a-zA-Z0-9._-]/g, '_')}`
       }));
 
-      window.AuraSoundNative.exportBackup(JSON.stringify({
-        tracks: exportTracks,
-        playlists,
-        appState,
-        artistCovers: JSON.parse(localStorage.getItem('auraArtistCovers') || '{}'),
-        albumCovers: this.getStoredAlbumCovers(),
-        albumTrackOrder: this.getStoredAlbumTrackOrders()
-      }));
+      // Defaults may never have been written on devices where the setting was left untouched.
+      const snapshot = new Map([
+        ['volume', Math.round(this.player.volume * 100)],
+        ['viewMode', this.state.activeViewMode],
+        ['activeSort', this.state.activeSort],
+        ['repeatMode', this.state.repeatMode],
+        ['libraryProfile', this.libraryPreferences.name],
+        ['libraryMembers', [...this.libraryPreferences.members]],
+        ['libraryPins', this.libraryPreferences.pins],
+        ...appState.map(({ key, value }) => [key, value])
+      ]);
+      // The native player may be several seconds ahead of the last periodic write.
+      if (this.state.currentTrackId) {
+        snapshot.set('lastTrackId', this.state.currentTrackId);
+        snapshot.set('lastPlaybackPosition', this.player.currentTrackId === this.state.currentTrackId
+          ? this.player.getCurrentTime() : this.state.currentPlaybackPosition);
+        snapshot.set('queue', this.state.queue);
+        snapshot.set('queueIndex', this.state.queueIndex);
+        snapshot.set('sourcePlaylist', this.state.playbackContext);
+        snapshot.set('isShuffle', this.state.isShuffle);
+        snapshot.set('shuffleSource', this.shuffleSource ?? null);
+        snapshot.set('shufflePositions', this.shufflePositions ?? null);
+        snapshot.set('repeatMode', this.state.repeatMode);
+      }
+      window.AuraSoundNative.exportBackup(
+        JSON.stringify({
+          tracks: exportTracks,
+          playlists,
+          appState: Array.from(snapshot, ([key, value]) => ({ key, value })),
+          coverSources,
+          recentQueries: this.getRecentQueries(),
+          ...Object.fromEntries(BACKUP_LOCAL_MAPS.map(([key, field]) => [field, this.getStoredLocalObject(key)]))
+        })
+      );
     } catch (error) {
       window.__auraSoundBackupBusy = false;
       console.error('[AuraSound Backup] 내보내기 준비 실패:', error);
@@ -1151,8 +1087,6 @@ class App {
       return;
     }
 
-    if (window.__auraSoundBackupBusy) return;
-    if (!(await showAuraDialog('백업 파일의 음악과 플레이리스트를 현재 라이브러리에 추가할까요?\n기존 데이터는 삭제되지 않습니다.', { confirm: true, title: '백업 불러오기' }))) return;
     if (window.__auraSoundBackupBusy) return;
     window.__auraSoundBackupBusy = true;
     try {
@@ -1176,24 +1110,27 @@ class App {
       return;
     }
     window.__auraSoundBackupBusy = false;
-    if (type === 'cancel') { document.getElementById('aura-import-progress')?.remove(); return; }
+    if (type === 'cancel') {
+      document.getElementById('aura-import-progress')?.remove();
+      return;
+    }
     if (type === 'error') {
       const panel = document.getElementById('aura-import-progress');
       if (panel) panel.querySelector('#aura-import-message').textContent = `불러오기 실패: ${payload || '알 수 없는 오류'}`;
       console.error('[AuraSound Backup]', payload);
-      if (panel) { panel.querySelector('#aura-import-close').hidden = false; panel.querySelector('#aura-import-progress-fill').style.width = '100%'; }
-      else alert(`백업 처리에 실패했습니다.\n${payload || ''}`.trim());
+      if (panel) {
+        panel.querySelector('#aura-import-close').hidden = false;
+        panel.querySelector('#aura-import-progress-fill').style.width = '100%';
+      } else alert(`백업 처리에 실패했습니다.\n${payload || ''}`.trim());
       return;
     }
-    if (type === 'exported') {
-      alert('AuraSound 백업 파일을 저장했습니다.');
-      return;
-    }
+    if (type === 'exported') alert('AuraSound 백업 파일을 저장했습니다.');
   }
 
   async applyImportedBackup(payload) {
-
     let data;
+    let updatedTracks = 0;
+    let updatedPlaylists = 0;
     let trackResults = [];
     let addedTracks = 0;
     let addedPlaylists = 0;
@@ -1205,51 +1142,59 @@ class App {
       const resultById = new Map(trackResults.filter(item => item.id).map(item => [item.id, item]));
 
       const existingTracks = new Map(this.state.tracks.map(track => [track.id, track]));
-
+      const existingPlaylists = new Map(this.state.playlists.map(playlist => [playlist.id, playlist]));
       for (const track of importedTracks) {
         if (!track?.id) continue;
         const existing = existingTracks.get(track.id);
-        if (existing) {
-          if (existing.recoveredFromFile || (track.filePath !== existing.filePath &&
-              window.AuraSoundNative.getMusicFileSize(existing.filePath) <= 0)) {
-            const restored = { ...existing, ...track };
-            if (!track.recoveredFromFile) delete restored.recoveredFromFile;
-            await this.storage.saveTrack(restored);
-            Object.assign(existing, restored);
-            if (!track.recoveredFromFile) delete existing.recoveredFromFile;
-            continue;
-          }
-          const previous = resultById.get(track.id);
-          if (previous) { previous.status = 'skipped'; previous.reason = '같은 ID의 곡이 이미 보관함에 있습니다.'; }
-          else { const skipped = { id: track.id, title: track.title || track.fileName || '이름 없는 곡', status: 'skipped', reason: '같은 ID의 곡이 이미 보관함에 있습니다.' }; trackResults.push(skipped); resultById.set(track.id, skipped); }
-          continue;
-        }
+        // Android has already resolved the audio path. Keep references held by the queue valid.
         await this.storage.saveTrack(track);
-        this.state.tracks.push(track);
-        existingTracks.set(track.id, track);
+        if (existing) {
+          for (const key of Object.keys(existing)) if (!Object.hasOwn(track, key)) delete existing[key];
+          Object.assign(existing, track);
+          updatedTracks++;
+        } else {
+          this.state.tracks.push(track);
+          existingTracks.set(track.id, track);
+          addedTracks++;
+        }
         const successfulResult = resultById.get(track.id);
-        if (successfulResult) { successfulResult.status = 'success'; successfulResult.reason = '불러오기 성공'; }
-        else { const addedResult = { id: track.id, title: track.title || track.fileName || '이름 없는 곡', status: 'success', reason: '불러오기 성공' }; trackResults.push(addedResult); resultById.set(track.id, addedResult); }
-        addedTracks++;
+        if (successfulResult) {
+          successfulResult.status = 'success';
+          successfulResult.reason = '불러오기 성공';
+        } else {
+          const addedResult = {
+            id: track.id,
+            title: track.title || track.fileName || '이름 없는 곡',
+            status: 'success',
+            reason: '불러오기 성공'
+          };
+          trackResults.push(addedResult);
+          resultById.set(track.id, addedResult);
+        }
       }
 
-      const existingPlaylistIds = new Set(this.state.playlists.map(playlist => playlist.id));
       for (const playlist of importedPlaylists) {
-        if (!playlist?.id || existingPlaylistIds.has(playlist.id)) continue;
-        const trackIds = Array.isArray(playlist.trackIds)
-          ? playlist.trackIds.filter(id => existingTracks.has(id))
-          : [];
+        if (!playlist?.id) continue;
+        const existing = existingPlaylists.get(playlist.id);
+        const trackIds = Array.isArray(playlist.trackIds) ? playlist.trackIds.filter(id => existingTracks.has(id)) : [];
         const nextPlaylist = { ...playlist, trackIds };
         await this.storage.savePlaylist(nextPlaylist);
-        this.state.playlists.push(nextPlaylist);
-        existingPlaylistIds.add(nextPlaylist.id);
-        addedPlaylists++;
+        if (existing) {
+          for (const key of Object.keys(existing)) if (!Object.hasOwn(nextPlaylist, key)) delete existing[key];
+          Object.assign(existing, nextPlaylist);
+          updatedPlaylists++;
+        } else {
+          this.state.playlists.push(nextPlaylist);
+          existingPlaylists.set(playlist.id, nextPlaylist);
+          addedPlaylists++;
+        }
       }
     } catch (error) {
       console.error('[AuraSound Backup] 불러오기 적용 실패:', error);
-      const message = addedTracks || addedPlaylists
-        ? `음악 ${addedTracks}곡, 플레이리스트 ${addedPlaylists}개를 추가했습니다. 나머지 데이터를 저장하지 못했습니다.`
-        : '백업 파일을 적용하지 못했습니다.';
+      const message =
+        addedTracks || addedPlaylists || updatedTracks || updatedPlaylists
+          ? `음악 ${addedTracks + updatedTracks}곡, 플레이리스트 ${addedPlaylists + updatedPlaylists}개를 복원했습니다. 나머지 데이터를 저장하지 못했습니다.`
+          : '백업 파일을 적용하지 못했습니다.';
       const panel = document.getElementById('aura-import-progress');
       if (panel) {
         panel.querySelector('#aura-import-message').textContent = message;
@@ -1259,6 +1204,8 @@ class App {
     }
 
     const warnings = await this.restoreBackupPreferences(data);
+    if (updatedTracks || updatedPlaylists)
+      warnings.unshift(`음악 ${updatedTracks}곡, 플레이리스트 ${updatedPlaylists}개 갱신`);
     try {
       this.renderAll();
       this.updateSettingsUI();
@@ -1271,19 +1218,19 @@ class App {
 
   async restoreBackupPreferences(data) {
     const failed = [];
-    const fields = [
-      ['auraArtistCovers', data.artistCovers, '아티스트 커버', value => typeof value === 'string' && value],
-      ['auraAlbumCovers', data.albumCovers, '앨범 커버', value => typeof value === 'string' && value],
-      ['auraAlbumTrackOrder', data.albumTrackOrder, '앨범 곡 순서', Array.isArray]
-    ];
-    for (const [key, values, label, isValid] of fields) {
+    for (const [key, field, label] of BACKUP_LOCAL_MAPS) {
+      const values = data[field];
+      const isValid = field.endsWith('Covers')
+        ? value => typeof value === 'string' && value
+        : value => Array.isArray(value) && value.every(id => typeof id === 'string');
       if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
       const entries = Object.entries(values).filter(([id, value]) => id && isValid(value));
       if (!entries.length) continue;
       try {
         const existing = this.getStoredLocalObject(key);
         if (entries.every(([id, value]) => existing[id] === value)) continue;
-        const merged = { ...existing, ...Object.fromEntries(entries) };
+        const incoming = Object.fromEntries(entries);
+        const merged = { ...existing, ...incoming };
         localStorage.setItem(key, JSON.stringify(merged));
       } catch (error) {
         console.warn('[AuraSound Backup] 복원 실패:', label, error);
@@ -1291,29 +1238,149 @@ class App {
       }
     }
 
+    if (Array.isArray(data.recentQueries) && data.recentQueries.length) {
+      try {
+        const terms = [...data.recentQueries, ...this.getRecentQueries()];
+        const recent = [...new Set(terms.filter(q => typeof q === 'string' && q.trim()))].slice(0, 12);
+        localStorage.setItem('recentQueries', JSON.stringify(recent));
+      } catch {
+        failed.push('최근 검색 기록');
+      }
+    }
+    for (const source of Array.isArray(data.coverSources) ? data.coverSources : []) {
+      if (typeof source?.id !== 'string' || !/^(artist|album|track|playlist):./.test(source.id) ||
+          typeof source.sourceData !== 'string' || !source.sourceData.startsWith('data:image/')) continue;
+      try {
+        await this.storage.saveCoverSource(source);
+      } catch {
+        if (!failed.includes('커버 원본 및 자르기 정보')) failed.push('커버 원본 및 자르기 정보');
+      }
+    }
+
+    const playback = new Map();
+    const settings = new Map();
     let settingsFailed = false;
     for (const item of Array.isArray(data.appState) ? data.appState : []) {
       if (typeof item?.key !== 'string' || !item.key || !Object.hasOwn(item, 'value')) continue;
       try {
-        const exists = await this.storage.getStateKey(item.key);
+        if (['lastTrackId', 'lastPlaybackPosition', 'queue', 'queueIndex', 'sourcePlaylist', 'isShuffle', 'shuffleSource', 'shufflePositions'].includes(item.key)) {
+          playback.set(item.key, item.value);
+          continue;
+        }
         if (item.key.startsWith(ALBUM_RELEASE_PREFIX)) {
-          const release = albumReleaseInfo(exists ?? item.value);
-          if (exists == null) await this.storage.saveStateKey(item.key, release);
+          const release = albumReleaseInfo(item.value);
+          await this.storage.saveStateKey(item.key, release);
           this.albumReleases.set(item.key.slice(ALBUM_RELEASE_PREFIX.length), release);
         } else if (item.key.startsWith(ALBUM_COLLECTION_PREFIX)) {
-          const record = readAlbumCollection(exists ?? item.value);
+          const record = readAlbumCollection(item.value);
           if (!record) continue;
-          if (exists == null) await this.storage.saveStateKey(item.key, record);
+          await this.storage.saveStateKey(item.key, record);
           this.albumCollections.set(item.key.slice(ALBUM_COLLECTION_PREFIX.length), record);
           this._assignedAlbums = null;
-        } else if (exists == null) await this.storage.saveStateKey(item.key, item.value);
+        } else {
+          const value = item.value;
+          await this.storage.saveStateKey(item.key, value);
+          this.readCollectionPreference(item.key, value);
+          settings.set(item.key, value);
+        }
       } catch (error) {
         console.warn('[AuraSound Backup] 설정 복원 실패:', item.key, error);
         settingsFailed = true;
       }
     }
+    try {
+      this.applyBackupSettings(settings);
+      await this.restorePlayback(playback);
+    } catch (error) {
+      console.warn('[AuraSound Backup] 재생 상태 복원 실패:', error);
+      failed.push('재생 상태');
+    }
     if (settingsFailed) failed.push('일부 설정');
     return failed.length ? [`복원하지 못한 항목: ${failed.join(', ')}`] : [];
+  }
+
+  applyBackupSettings(settings) {
+    const volume = settings.get('volume');
+    if (Number.isFinite(volume)) {
+      this.player.setVolume(volume);
+      const bar = document.getElementById('volume-bar');
+      if (bar) {
+        bar.value = volume;
+        bar.style.setProperty('--volume-progress', bar.value + '%');
+      }
+    }
+    const mode = settings.get('viewMode');
+    if (mode === 'list' || mode === 'grid') {
+      this.state.activeViewMode = mode;
+      if (document.getElementById('btn-library-layout')) this.applyViewModeUI();
+    }
+    const sort = settings.get('activeSort') === 'artist_asc' ? 'title_asc' : settings.get('activeSort');
+    if (Object.hasOwn(this.sortOptions, sort)) this.state.activeSort = this.state.librarySortMode = sort;
+    const repeat = settings.get('repeatMode');
+    if (['all', 'one', 'off'].includes(repeat)) {
+      this.state.repeatMode = repeat;
+      this.sendNativeMessage('repeat', { mode: repeat });
+    }
+  }
+
+  async restorePlayback(values) {
+    if (!values.size) return;
+    // Map old paths and artwork to the actual restored songs, retaining duplicate queue entries.
+    const track = this.getTrackById(values.get('lastTrackId'));
+    const source = values.get('queue');
+    const positions = values.get('shufflePositions');
+    const keptPositions = [];
+    const queue = [];
+    let index = -1;
+    if (Array.isArray(source)) {
+      source.forEach((entry, i) => {
+        const song = this.getTrackById(typeof entry === 'string' ? entry : entry?.id);
+        if (!song) return;
+        if (i === values.get('queueIndex') && song === track) index = queue.length;
+        queue.push(song);
+        if (Array.isArray(positions)) keptPositions.push(positions[i]);
+      });
+    }
+    if (track && index < 0) index = queue.indexOf(track);
+    if (track && index < 0) {
+      queue.unshift(track);
+      index = 0;
+    }
+    const seconds = values.get('lastPlaybackPosition');
+    const position = track && Number.isFinite(seconds) ? Math.max(0, Math.min(seconds, track.duration || Infinity)) : 0;
+    const context = values.get('sourcePlaylist');
+    const playbackContext = track ? this.normalizePlaybackContext(context, track) : null;
+    const replaceQueue = Boolean(track || (!this.getCurrentTrack() && queue.length));
+    const isShuffle = values.get('isShuffle') === true;
+    const restored = { isShuffle, shuffleSource: null, shufflePositions: null };
+    if (isShuffle) {
+      const order = replaceQueue
+        ? restoreShuffleOrder(queue, values.get('shuffleSource'), keptPositions)
+        : restoreShuffleOrder(this.state.queue, this.shuffleSource, this.shufflePositions);
+      Object.assign(restored, order);
+    }
+    if (replaceQueue) {
+      Object.assign(restored, { queue, queueIndex: index, lastTrackId: track?.id ?? null,
+        lastPlaybackPosition: position, sourcePlaylist: playbackContext });
+    }
+    if (track && !this.player.paused) this.player.pause();
+    await this.storage.saveStateEntries(Object.entries(restored).map(([key, value]) => ({ key, value })));
+    this.state.isShuffle = isShuffle;
+    this.shuffleSource = restored.shuffleSource;
+    this.shufflePositions = restored.shufflePositions;
+    if (restored.queue) {
+      Object.assign(this.state, { queue, queueIndex: index, currentTrackId: track?.id ?? null,
+        currentPlaybackPosition: position, playbackContext });
+    }
+    if (track) {
+      await this.player.loadTrack(track, position, { skipNativeLoad: true });
+      this.syncNativeQueue();
+      this.sendNativeMessage('seek', { position });
+      this.updatePlayerUI(track);
+      this.updateMediaSession(track);
+      this.refreshQueueIfOpen();
+    } else if (document.getElementById('btn-repeat')) this.updatePlaybackModes();
+    if (values.get('lastTrackId') && !track) throw new Error('마지막 재생 곡이 없습니다.');
   }
 
   async migrateTracksToNativeStorage() {
@@ -1326,14 +1393,11 @@ class App {
       if (!track.fileBlob) continue;
 
       try {
-        const relativePath = await NativeMusicStorage.importFile(
-          track.fileBlob,
-          track.id
-        );
+        const relativePath = await NativeMusicStorage.importFile(track.fileBlob, track.id);
 
         track.filePath = relativePath;
-        track.folderPath = 'Music';
-        track.folderName = 'AuraSound Music';
+
+
         track.fileSize = track.fileBlob.size;
         track.fileType = track.fileBlob.type || track.fileType || 'audio/*';
         delete track.fileBlob;
@@ -1354,37 +1418,25 @@ class App {
         t.album = '';
       }
 
-      t.albumArtist =
-        t.albumArtist || '';
+      t.albumArtist = t.albumArtist || '';
 
-      t.genre =
-        t.genre || '';
+      t.genre = t.genre || '';
 
-      t.year =
-        t.year || '';
+      t.year = t.year || '';
 
-      t.trackNumber =
-        t.trackNumber || '';
+      t.trackNumber = t.trackNumber || '';
 
-      t.discNumber =
-        t.discNumber || '';
+      t.discNumber = t.discNumber || '';
 
-      t.comment =
-        t.comment || '';
+      t.comment = t.comment || '';
 
-      t.artworkData =
-        t.artworkData || '';
+      t.artworkData = t.artworkData || '';
       t.customCoverData = t.customCoverData || '';
       if (typeof t.coverFollowsAlbum !== 'boolean') t.coverFollowsAlbum = true;
 
-      t.fileSize =
-        t.fileSize ||
-        (t.fileBlob?.size || 0);
+      t.fileSize = t.fileSize || t.fileBlob?.size || 0;
 
-      t.fileType =
-        t.fileType ||
-        t.fileBlob?.type ||
-        'audio/*';
+      t.fileType = t.fileType || t.fileBlob?.type || 'audio/*';
     });
   }
 
@@ -1404,404 +1456,110 @@ class App {
   }
 
   initializeDynamicUI() {
-    const info =
-      document.querySelector(
-        '#view-settings .settings-section:last-child .desc'
-      );
+    const info = document.querySelector('#view-settings .settings-section:last-child .desc');
 
     if (info) {
       info.textContent = `AuraSound v${APP_VERSION}`;
     }
-
-    this.ensureSelectionToolbar();
   }
 
-  ensureSelectionToolbar() {
-    const library =
-      document.getElementById(
-        'view-library'
-      );
+  confirmTrackDeletion(id) {
+    const track = this.getTrackById(id);
+    if (!track) return;
+    const title = track.title || track.fileName || '이 곡';
+    this.confirmDeletion('노래', `${title}을(를) 이 기기에서 완전히 삭제하시겠어요?`, () => this.deleteTracks([track]));
+  }
 
-    if (
-      !library ||
-      document.getElementById(
-        'selection-bar'
-      )
-    ) {
-      return;
+  async deleteTracks(tracks) {
+    if (this.storage.library && typeof this.storage.library.removeTracks !== 'function') {
+      throw new Error('곡 삭제를 지원하지 않는 보관함입니다.');
     }
-
-    const bar =
-      document.createElement('div');
-
-    bar.id =
-      'selection-bar';
-
-    bar.className =
-      'selection-bar hidden';
-
-    bar.innerHTML = `
-      <strong id="selection-count">
-        0곡 선택
-      </strong>
-
-      <button
-        class="btn-secondary clickable"
-        id="select-all">
-        전체 선택
-      </button>
-
-      <button
-        class="btn-secondary clickable"
-        id="select-edit">
-        정보 편집
-      </button>
-
-      <button
-        class="btn-secondary clickable"
-        id="select-playlist">
-        플레이리스트
-      </button>
-
-      <button
-        class="btn-secondary clickable"
-        id="select-delete">
-        삭제
-      </button>
-
-      <button
-        class="btn-icon clickable"
-        id="select-close">
-        <span class="material-symbols-rounded">
-          close
-        </span>
-      </button>
-    `;
-
-    library.insertBefore(
-      bar,
-      library.querySelector(
-        '.library-content-list'
-      )
-    );
-
-    bar
-      .querySelector('#select-all')
-      .onclick =
-      () => this.selectAllVisibleTracks();
-
-    bar
-      .querySelector('#select-edit')
-      .onclick =
-      () => {
-        const ids =
-          [...this.state.selectedTrackIds];
-
-        if (ids.length) {
-          const first = this.getTrackById(ids[0]);
-
-          this.openTrackEditor(
-            first,
-            ids
-          );
+    const removed = new Set();
+    let failure;
+    for (const track of tracks) {
+      if (!this.getTrackById(track.id)) continue;
+      try {
+        if (track.filePath && !NativeMusicStorage.deleteFile(track.filePath)) {
+          throw new Error('음악 파일 삭제 실패');
         }
-      };
-
-    bar
-      .querySelector('#select-playlist')
-      .onclick =
-      () => this.addSelectedToPlaylist();
-
-    bar
-      .querySelector('#select-delete')
-      .onclick =
-      () => this.deleteSelectedTracks();
-
-    bar
-      .querySelector('#select-close')
-      .onclick =
-      () => this.toggleSelectionMode(false);
+        removed.add(track.id);
+      } catch (error) {
+        failure = error;
+        break;
+      }
+    }
+    if (removed.size) await this.commitTrackRemoval(removed);
+    if (failure) throw failure;
   }
 
-  toggleSelectionMode(force) {
-    this.state.selectionMode =
-      typeof force === 'boolean'
-        ? force
-        : !this.state.selectionMode;
-
-    if (!this.state.selectionMode) {
-      this.state.selectedTrackIds.clear();
+  async commitTrackRemoval(removed) {
+    const keep = id => !removed.has(id);
+    const updates = [];
+    for (const playlist of this.state.playlists) {
+      if (playlist.trackIds.some(id => removed.has(id))) {
+        updates.push({ ...playlist, trackIds: playlist.trackIds.filter(keep) });
+      }
+    }
+    const albums = new Map();
+    for (const [id, album] of this.albumCollections) {
+      if (album.trackIds.some(trackId => removed.has(trackId))) {
+        albums.set(id, { ...album, trackIds: album.trackIds.filter(keep) });
+      }
     }
 
-    document
-      .getElementById('selection-bar')
-      ?.classList.toggle(
-        'hidden',
-        !this.state.selectionMode
-      );
-
-    if (this.state.activeView === 'library') {
-      this.renderLibrary(
-        document.getElementById(
-          'library-search-input'
-        ).value
-      );
+    const { currentTrackId, queue, queueIndex, playbackContext } = this.state;
+    const stop = removed.has(currentTrackId);
+    let nextIndex = stop ? -1 : queueIndex;
+    const nextQueue = queue.filter((track, index) => {
+      if (keep(track.id)) return true;
+      if (!stop && index < queueIndex) nextIndex--;
+      return false;
+    });
+    const source = stop
+      ? null
+      : playbackContext?.trackIds
+        ? { ...playbackContext, trackIds: playbackContext.trackIds.filter(keep) }
+        : playbackContext;
+    const entries = Array.from(albums, ([id, value]) => ({ key: ALBUM_COLLECTION_PREFIX + id, value }));
+    entries.push({ key: 'queue', value: nextQueue }, { key: 'queueIndex', value: nextIndex });
+    if (source !== playbackContext) entries.push({ key: 'sourcePlaylist', value: source });
+    if (stop) entries.push({ key: 'lastTrackId', value: null }, { key: 'lastPlaybackPosition', value: 0 });
+    const shuffle = this.state.isShuffle
+      ? restoreShuffleOrder(nextQueue, this.shuffleSource, this.shufflePositions?.filter((_, i) => keep(queue[i].id)))
+      : { shuffleSource: this.shuffleSource?.filter(keep), shufflePositions: null };
+    if (shuffle.shuffleSource) {
+      entries.push({ key: 'shuffleSource', value: shuffle.shuffleSource },
+        { key: 'shufflePositions', value: shuffle.shufflePositions });
     }
+    await this.storage.removeTracks([...removed], updates, entries);
 
-    this.updateSelectionBar();
-  }
-
-  updateSelectionBar() {
-    const bar =
-      document.getElementById(
-        'selection-bar'
-      );
-
-    if (!bar) return;
-
-    bar.classList.toggle(
-      'hidden',
-      !this.state.selectionMode
-    );
-
-    const count =
-      document.getElementById(
-        'selection-count'
-      );
-
-    if (count) {
-      count.textContent =
-        `${this.state.selectedTrackIds.size}곡 선택`;
+    this.state.tracks = this.state.tracks.filter(track => keep(track.id));
+    const changed = new Map(updates.map(item => [item.id, item.trackIds]));
+    for (const playlist of this.state.playlists) {
+      if (changed.has(playlist.id)) playlist.trackIds = changed.get(playlist.id);
     }
-  }
-
-  toggleTrackSelection(id, checked) {
-    if (checked) {
-      this.state.selectedTrackIds.add(id);
-    } else {
-      this.state.selectedTrackIds.delete(id);
+    for (const [id, album] of albums) this.albumCollections.set(id, album);
+    this._assignedAlbums = null;
+    Object.assign(this, shuffle);
+    this.state.queue = nextQueue;
+    this.state.queueIndex = nextIndex;
+    this.state.playbackContext = source;
+    if (stop) {
+      this.state.currentTrackId = null;
+      this.state.currentPlaybackPosition = 0;
+      this.playbackRequest++;
+      this.player.releaseTrack(currentTrackId);
+      document.getElementById('mini-player').classList.add('hidden');
+      this.closeFullPlayer();
     }
-
-    this.updateSelectionBar();
-  }
-
-  selectAllVisibleTracks() {
-    const q =
-      (
-        document.getElementById(
-          'library-search-input'
-        ).value || ''
-      )
-        .toLowerCase()
-        .trim();
-
-    const tracks =
-      this.state.tracks.filter(
-        t =>
-          !q ||
-          buildTrackSearchText(t)
-            .includes(q)
-      );
-
-    tracks.forEach(t =>
-      this.state.selectedTrackIds.add(
-        t.id
-      )
-    );
-
-    this.renderLibrary(q);
-    this.updateSelectionBar();
-  }
-
-  async addSelectedToPlaylist() {
-    if (!this.state.selectedTrackIds.size) {
-      alert('먼저 곡을 선택해주세요.');
-      return;
-    }
-
-    this.openAddTracksToPlaylistModal(
-      [...this.state.selectedTrackIds]
-    );
-  }
-
-  openAddTracksToPlaylistModal(ids) {
-    let html =
-      this.state.playlists
-        .map(
-          p => `
-            <button
-              class="btn-secondary clickable"
-              style="width:100%;margin-bottom:8px;text-align:left"
-              data-id="${p.id}">
-              ${escapeHtml(p.name)}
-            </button>
-          `
-        )
-        .join('');
-
-    if (!html) {
-      html =
-        '<p>플레이리스트가 없습니다.</p>';
-    }
-
-    this.showModal(
-      '선택한 곡을 플레이리스트에 추가',
-      `
-        <div class="modal-body-scroll">
-          ${html}
-        </div>
-      `,
-      null
-    );
-
-    document
-      .querySelectorAll(
-        '#modal-body button[data-id]'
-      )
-      .forEach(btn => {
-        btn.onclick =
-          async () => {
-            const playlist =
-              this.getPlaylist(
-                btn.dataset.id
-              );
-
-            if (playlist) {
-              ids.forEach(id => {
-                if (
-                  !playlist.trackIds.includes(id)
-                ) {
-                  playlist.trackIds.push(id);
-                }
-              });
-
-              await this.storage.savePlaylist(
-                playlist
-              );
-
-              this.toggleSelectionMode(false);
-
-              document
-                .getElementById(
-                  'modal-overlay'
-                )
-                .classList.remove('active');
-
-              this.renderAll();
-            }
-          };
-      });
-
-    document
-      .getElementById(
-        'btn-modal-confirm'
-      )
-      .style.display = 'none';
-  }
-
-  async deleteSelectedTracks() {
-    const ids =
-      [...this.state.selectedTrackIds];
-
-    if (!ids.length) {
-      alert('먼저 곡을 선택해주세요.');
-      return;
-    }
-
-    if (!(await showAuraDialog(
-      `${ids.length}곡을 보관함에서 삭제하시겠습니까?`,
-      { confirm: true, title: '곡 삭제' }
-    ))) return;
-
-    for (const id of ids) {
-      await this.deleteTrackById(id);
-    }
-
-    this.toggleSelectionMode(false);
-
-    this.renderAll();
+    this.syncNativeQueue();
+    this.refreshQueueIfOpen();
+    this.refreshTrackViews();
     this.updateSettingsUI();
   }
 
-  async deleteTrackById(id) {
-    const track = this.getTrackById(id);
-    if (!track) return;
-
-    if (typeof this.player.releaseTrack === 'function') this.player.releaseTrack(id);
-
-    if (track.filePath) {
-      const deletionResult = NativeMusicStorage.deleteFile(track.filePath);
-      if (deletionResult === false) {
-        throw new Error(`음악 파일을 기기에서 삭제하지 못했습니다: ${track.title || track.fileName || ''}`);
-      }
-    }
-    await this.storage.deleteTrack(id);
-
-    this.state.tracks =
-      this.state.tracks.filter(
-        t => t.id !== id
-      );
-
-    for (const [albumId, album] of this.albumCollections) {
-      if (album.trackIds.includes(id)) {
-        await this.saveAlbumCollection(albumId, { ...album, trackIds: album.trackIds.filter(trackId => trackId !== id) });
-      }
-    }
-
-    for (
-      const playlist of this.state.playlists
-    ) {
-      if (
-        playlist.trackIds.includes(id)
-      ) {
-        playlist.trackIds =
-          playlist.trackIds.filter(
-            x => x !== id
-          );
-
-        await this.storage.savePlaylist(
-          playlist
-        );
-      }
-    }
-
-    if (
-      this.state.currentTrackId === id
-    ) {
-      this.player.audio.pause();
-      this.player.audio.src = '';
-
-      this.state.currentTrackId = null;
-
-      document
-        .getElementById('mini-player')
-        .classList.add('hidden');
-      this.closeFullPlayer();
-    }
-
-    this.state.queue =
-      this.state.queue.filter(
-        t => t.id !== id
-      );
-
-    await this.storage.saveStateKey(
-      'queue',
-      this.state.queue
-    );
-    this.syncNativeQueue();
-  }
-
-  setAudioOutput(kind, name, canSwitch) {
-    const connected = kind === 'bluetooth' || kind === 'wired';
-    const player = document.getElementById('mini-player');
-    player.classList.toggle('has-headphones', connected);
-    document.getElementById('mini-output-name').textContent = name;
-    document.getElementById('mini-output-symbol').textContent = kind === 'bluetooth' ? 'bluetooth' : 'headphones';
-    const button = document.getElementById('mini-output');
-    button.disabled = !canSwitch;
-    button.setAttribute('aria-label', (connected ? name : '이 기기') + (canSwitch ? ' · 오디오 출력 변경' : '에서 재생'));
-    button.firstElementChild.textContent = connected ? 'headphones' : 'devices';
-    this.safeApplyMarquee();
+  setAudioOutput(kind, name, canSwitch, devices) {
+    this.outputs?.update(kind, name, canSwitch, devices);
   }
 
   updateMiniPlayerColor(artwork = '') {
@@ -1844,8 +1602,10 @@ class App {
       let dominant = null;
       for (let index = 0; index < pixels.length; index += 4) {
         const alpha = pixels[index + 3] / 255;
-        if (alpha < .08) continue;
-        const red = pixels[index], green = pixels[index + 1], blue = pixels[index + 2];
+        if (alpha < 0.08) continue;
+        const red = pixels[index],
+          green = pixels[index + 1],
+          blue = pixels[index + 2];
         const key = ((red >> 5) * 8 + (green >> 5)) * 8 + (blue >> 5);
         let group = colors.get(key);
         if (!group) {
@@ -1865,7 +1625,7 @@ class App {
         const channels = [group.red, group.green, group.blue].map(sum => sum / group.weight);
         const peak = Math.max(...channels);
         const chroma = peak - Math.min(...channels);
-        if (chroma < 20 || group.weight < pixels.length / 4 * .008) continue;
+        if (chroma < 20 || group.weight < (pixels.length / 4) * 0.008) continue;
         const midtone = Math.min(1, peak / 80, (255 - peak) / 65);
         const score = chroma * Math.sqrt(group.weight) * midtone;
         if (score > best) {
@@ -1873,9 +1633,16 @@ class App {
           selected = group;
         }
       }
-      return '#' + ['red', 'green', 'blue'].map(channel =>
-        Math.round(selected[channel] / selected.weight).toString(16).padStart(2, '0')
-      ).join('');
+      return (
+        '#' +
+        ['red', 'green', 'blue']
+          .map(channel =>
+            Math.round(selected[channel] / selected.weight)
+              .toString(16)
+              .padStart(2, '0')
+          )
+          .join('')
+      );
     } catch (_) {
       return null;
     }
@@ -1885,12 +1652,14 @@ class App {
     if (Number(requestId) !== this._miniPlayerColorRequest || !/^#[\da-f]{6}$/i.test(color || '')) return;
     const style = document.documentElement.style;
     style.setProperty('--playing-artwork-color', color);
-    const rgb = color.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+    const rgb = color
+      .slice(1)
+      .match(/../g)
+      .map(pair => parseInt(pair, 16));
     const peak = Math.max(...rgb);
     const saturation = peak ? 1 - Math.min(...rgb) / peak : 0;
-    // Keep muted artwork muted. Increase the contrast of stronger accent colors gradually.
-    const intensity = Math.max(0, Math.min(1, (saturation - .42) / .12));
-    const gain = Math.min(1 / (saturation || 1), 1 + .10 * intensity);
+    const intensity = Math.max(0, Math.min(1, (saturation - 0.42) / 0.12));
+    const gain = Math.min(1 / (saturation || 1), 1 + 0.1 * intensity);
     const ceiling = 84 + 8 * intensity;
     const scale = ceiling / Math.max(ceiling, peak);
     const background = rgb.map(value => Math.round((peak - (peak - value) * gain) * scale));
@@ -1904,9 +1673,7 @@ class App {
       '.track-artwork',
       '.mini-album-art',
       '.playlist-cover-large',
-      '.artist-home-art',
-      '.artist-list-art',
-      '.track-detail-art'
+      '.artist-list-art'
     ].join(',');
 
     const pendingCovers = new Set();
@@ -1983,11 +1750,7 @@ class App {
     }
   }
 
-  setCoverElement(
-    element,
-    data,
-    icon = 'music_note'
-  ) {
+  setCoverElement(element, data, icon = 'music_note') {
     if (!element) return;
 
     element.innerHTML = '';
@@ -1996,9 +1759,13 @@ class App {
       const img = document.createElement('img');
       img.alt = '';
       img.src = data;
-      img.addEventListener('error', () => {
-        element.innerHTML = `<span class="material-symbols-rounded">${icon}</span>`;
-      }, { once: true });
+      img.addEventListener(
+        'error',
+        () => {
+          element.innerHTML = `<span class="material-symbols-rounded">${icon}</span>`;
+        },
+        { once: true }
+      );
       element.appendChild(img);
       return;
     }
@@ -2049,17 +1816,6 @@ class App {
     return this.state.tracks.find(item => item.artworkData && albumTagId(item) === id)?.artworkData || '';
   }
 
-  createCoverFilePickerMarkup(inputId) {
-    return `
-      <div class="cover-file-picker">
-        <input class="cover-file-input" id="${inputId}" type="file" accept="image/*" aria-label="커버 이미지 파일 선택">
-        <label class="cover-file-button" for="${inputId}">파일 선택</label>
-        <button type="button" class="cover-adjust-button clickable" id="${inputId}-adjust">
-          <span class="material-symbols-rounded">crop</span><span>사진 조절</span>
-        </button>
-      </div>`;
-  }
-
   async prepareCoverSource(file, maxDimension = 1200) {
     const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -2087,181 +1843,269 @@ class App {
     });
   }
 
-  async openCoverEditor(options) {
-    const {
-      title, inputId, previewId, icon = 'music_note', cropShape = 'square', currentData = '',
-      sourceDataFallback = currentData, sourceKey, extraHTML = '',
-      followCheckboxId = '', followAlbumPreviewData = '', onSave, afterSave, largeArtwork = false
-    } = options;
-    let sourceRecord = null;
-    try { sourceRecord = await this.storage.getCoverSource(sourceKey); } catch (_) {}
-    let sourceData = sourceRecord?.sourceData || sourceDataFallback || '';
-    let settings = { zoom: 1, x: 50, y: 50, ...(sourceRecord?.settings || {}) };
-    let sourceImage = sourceData ? await this.loadCoverImage(sourceData).catch(() => null) : null;
-    let cropData = '';
+  openCollectionCoverEditor({ title, renderPreview, hasCustomCover, sourceKey, largeArtwork = false, onChange, afterChange }) {
+    const dialog = document.getElementById('collection-cover-editor');
+    if (dialog.open) return;
+    const lifetime = new AbortController();
+    const listen = { signal: lifetime.signal };
+    const action = name => dialog.querySelector(`[data-cover-action="${name}"]`);
+    const header = dialog.querySelector('.collection-cover-header');
+    const content = dialog.querySelector('.collection-cover-content');
+    const preview = dialog.querySelector('.collection-cover-preview');
+    const crop = dialog.querySelector('.collection-cover-crop');
+    const canvas = crop.querySelector('canvas');
+    const menu = dialog.querySelector('.collection-cover-menu-layer');
+    const status = dialog.querySelector('.collection-cover-status');
+    let image, sourceData, settings;
+    let busy = false;
+    let frame = 0;
 
-    const body = `
-      <div class="modal-body-scroll cover-editor-body">
-        <div class="art-preview" id="${previewId}"></div>
-        ${this.createCoverFilePickerMarkup(inputId)}
-        ${extraHTML}
-        <div class="cover-crop-panel" id="${inputId}-crop-panel" hidden>
-          <p class="editor-help-text">한 손가락으로 사진을 이동하고, 두 손가락을 오므리거나 벌려 확대·축소하세요. 두 손가락을 함께 움직이면 위치도 조절할 수 있어요.</p>
-          <div class="cover-crop-viewport${cropShape === 'circle' ? ' is-circle' : ''}">
-            <canvas class="cover-crop-canvas" id="${inputId}-crop-canvas" width="320" height="320" aria-label="사진 자르기 미리보기. 드래그하여 사진 위치 조절" tabindex="0"></canvas>
-          </div>
-          <div class="cover-crop-actions"><button type="button" class="btn-secondary clickable" id="${inputId}-reset-crop"><span class="material-symbols-rounded">restart_alt</span> 처음으로</button></div>
-          <p class="editor-help-text">${cropShape === 'circle' ? '원 안에 보이는 영역이 아티스트 사진에 표시돼요.' : '미리보기 안에 보이는 영역이 커버로 저장돼요.'} 사진 조절을 다시 열면 이전 설정을 이어서 바꿀 수 있습니다.</p>
-        </div>
-      </div>`;
-
-    this.showModal(title, body, async () => {
-      const followsAlbum = followCheckboxId && document.getElementById(followCheckboxId)?.checked;
-      if (!sourceData && !followsAlbum) { alert('먼저 사진 파일을 선택해주세요.'); return; }
-      if (sourceData && !sourceImage) { sourceImage = await this.loadCoverImage(sourceData).catch(() => null); }
-      if (sourceImage) {
-        if (largeArtwork) {
-          // Keep the backup and thumbnail payload bounded while retaining a larger source for the banner.
-          cropData = this.renderArtistCover(sourceImage, settings, 768, 88_000);
-        } else {
-          cropData = this.renderCoverCrop(sourceImage, settings, document.getElementById(`${inputId}-crop-canvas`), true);
-        }
+    action('remove').hidden = !hasCustomCover;
+    dialog.style.removeProperty('--cover-editor-tint');
+    renderPreview(preview);
+    const cover = preview.querySelector('img');
+    const applyTint = () => {
+      if (cover.naturalWidth) {
+        const color = this.sampleArtworkColor(cover);
+        if (color) dialog.style.setProperty('--cover-editor-tint', color);
       }
-      try {
-        await onSave({ cropData, sourceData, settings, followsAlbum });
-        if (sourceData && sourceKey) {
-          await this.storage.saveCoverSource({ id: sourceKey, sourceData, settings });
-        }
-        document.getElementById('modal-overlay').classList.remove('active');
-        if (typeof afterSave === 'function') await afterSave();
-      } catch (error) {
-        if (error?.message && !String(error.message).includes('커버 이미지가 없습니다')) console.error('[AuraSound Cover Editor]', error);
-        if (error?.message && !String(error.message).includes('커버 이미지가 없습니다')) alert(error.message);
-      }
-    });
+    };
+    if (cover?.complete) applyTint();
+    else cover?.addEventListener('load', applyTint, listen);
 
-    const preview = document.getElementById(previewId);
-    this.setCoverElement(preview, currentData || '', icon);
-    const panel = document.getElementById(`${inputId}-crop-panel`);
-    const canvas = document.getElementById(`${inputId}-crop-canvas`);
-    const input = document.getElementById(inputId);
-    let previewFrame = 0;
-    const updatePreview = () => {
-      if (previewFrame) return;
-      previewFrame = requestAnimationFrame(() => {
-        previewFrame = 0;
-        if (!canvas?.isConnected || !preview?.isConnected) return;
-        if (sourceImage) {
-          cropData = this.renderCoverCrop(sourceImage, settings, canvas, true);
-          if (!(followCheckboxId && document.getElementById(followCheckboxId)?.checked)) this.setCoverElement(preview, cropData, icon);
-        }
+    const setStatus = message => {
+      status.textContent = message;
+      status.hidden = !message;
+    };
+    const setBusy = value => {
+      busy = value;
+      action('back').disabled = value;
+      action('change').disabled = value;
+      action('apply').disabled = value;
+    };
+    const panel = menu.querySelector('.collection-cover-menu');
+    const showMenu = visible => {
+      panel.classList.remove('is-expanded', 'is-dragging');
+      panel.style.removeProperty('--sheet-height');
+      panel.style.transform = '';
+      menu.style.removeProperty('--sheet-backdrop-progress');
+      menu.classList.toggle('is-visible', visible);
+      menu.inert = !visible;
+      header.inert = content.inert = visible;
+      (visible ? action('camera') : action('change')).focus({ preventScroll: true });
+    };
+    const showCrop = visible => {
+      dialog.classList.toggle('is-cropping', visible);
+      dialog.setAttribute('aria-label', visible ? '사진 조절' : title);
+      action('back').firstElementChild.textContent = visible ? 'close' : 'arrow_back';
+      action('back').setAttribute('aria-label', visible ? '사진 조절 취소' : '뒤로가기');
+      crop.hidden = action('apply').hidden = !visible;
+      preview.hidden = action('change').hidden = visible;
+      canvas.classList.remove('is-dragging');
+    };
+    const close = () => {
+      lifetime.abort();
+      cancelAnimationFrame(frame);
+      this._backFromCoverEditor = null;
+      dialog.classList.remove('active');
+      dialog.close();
+    };
+    const back = () => {
+      if (busy) return;
+      setStatus('');
+      if (!menu.inert) showMenu(false);
+      else close();
+    };
+    const drawCrop = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (image) this.renderCoverCrop(image, settings, canvas);
       });
     };
-    const adjustButton = document.getElementById(`${inputId}-adjust`);
-    adjustButton?.addEventListener('click', () => {
-      if (!sourceImage) {
-        input?.click();
+    const save = async remove => {
+      if (busy || (!remove && !image)) return;
+      if (!menu.inert) showMenu(false);
+      setBusy(true);
+      setStatus(remove ? '사진 삭제 중…' : '사진 저장 중…');
+      try {
+        let data = '';
+        if (!remove) {
+          data = largeArtwork
+            ? this.renderArtistCover(image, settings, 768, 88_000)
+            : this.renderCoverCrop(image, settings, canvas, true);
+        }
+        if (!remove && !data) throw new Error('커버 사진을 만들지 못했습니다.');
+        await onChange(data);
+      } catch (error) {
+        console.error('[AuraSound Collection Cover]', error);
+        setBusy(false);
+        setStatus(remove ? '사진을 삭제하지 못했습니다.' : '사진을 저장하지 못했습니다.');
         return;
       }
-      panel.hidden = !panel.hidden;
-      if (!panel.hidden) updatePreview();
-    });
-    input?.addEventListener('change', async () => {
-      const file = input.files?.[0];
-      if (!file) return;
       try {
-        sourceData = await this.prepareCoverSource(file, largeArtwork ? 1800 : 1200);
-        sourceImage = await this.loadCoverImage(sourceData);
-        settings = { zoom: 1, x: 50, y: 50 };
-        if (followCheckboxId) {
-          const follow = document.getElementById(followCheckboxId);
-          if (follow) follow.checked = false;
-        }
-        panel.hidden = false;
-        updatePreview();
+        if (remove) await this.storage.deleteCoverSource(sourceKey);
+        else await this.storage.saveCoverSource({ id: sourceKey, sourceData, settings });
       } catch (error) {
-        alert(error?.message || '이미지를 불러오지 못했습니다.');
+        console.warn('[AuraSound Cover Source]', error);
       }
-    });
-    if (canvas) {
-      canvas.style.touchAction = 'none';
-      const pointers = new Map();
-      let gesture = null;
-      const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-      const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
-      const getCanvasRect = () => canvas.getBoundingClientRect();
-      const panBy = (dx, dy) => {
-        if (!sourceImage) return;
-        const rect = getCanvasRect();
-        if (!rect.width || !rect.height) return;
-        const side = Math.min(sourceImage.naturalWidth, sourceImage.naturalHeight) / Math.max(1, Number(settings.zoom) || 1);
-        settings.x = Math.max(0, Math.min(100, settings.x - dx * side / rect.width / sourceImage.naturalWidth * 100));
-        settings.y = Math.max(0, Math.min(100, settings.y - dy * side / rect.height / sourceImage.naturalHeight * 100));
-      };
-      const updateGestureBaseline = () => {
-        const points = [...pointers.values()];
-        if (points.length >= 2) {
-          gesture = { type: 'pinch', midpoint: midpoint(points[0], points[1]), distance: Math.max(1, distance(points[0], points[1])) };
-        } else if (points.length === 1) {
-          gesture = { type: 'pan', point: { ...points[0] } };
-        } else gesture = null;
-      };
-      canvas.addEventListener('pointerdown', event => {
-        if (!sourceImage) return;
-        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-        try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
-        canvas.classList.add('is-dragging');
-        updateGestureBaseline();
+      if (remove) {
+        await Promise.allSettled(menu.getAnimations({ subtree: true }).map(animation => animation.finished));
+      }
+      close();
+      afterChange();
+    };
+
+    this._backFromCoverEditor = back;
+    dialog.addEventListener(
+      'cancel',
+      event => {
         event.preventDefault();
-      });
-      canvas.addEventListener('pointermove', event => {
-        if (!pointers.has(event.pointerId) || !sourceImage) return;
-        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-        const points = [...pointers.values()];
-        if (points.length >= 2) {
-          const mid = midpoint(points[0], points[1]);
-          const nextDistance = Math.max(1, distance(points[0], points[1]));
-          if (gesture?.type === 'pinch') {
-            const ratio = nextDistance / Math.max(1, gesture.distance);
-            settings.zoom = Math.max(1, Math.min(3, settings.zoom * ratio));
-            panBy(mid.x - gesture.midpoint.x, mid.y - gesture.midpoint.y);
+        back();
+      },
+      listen
+    );
+    action('back').addEventListener('click', back, listen);
+    action('change').addEventListener('click', () => showMenu(true), listen);
+    action('dismiss').addEventListener('click', () => showMenu(false), listen);
+    action('apply').addEventListener('click', () => void save(false), listen);
+    action('remove').addEventListener('click', () => void save(true), listen);
+    for (const kind of ['camera', 'gallery']) {
+      const input = dialog.querySelector(`[data-cover-file="${kind}"]`);
+      input.value = '';
+      action(kind).addEventListener(
+        'click',
+        () => {
+          showMenu(false);
+          input.click();
+        },
+        listen
+      );
+      input.addEventListener(
+        'cancel',
+        event => {
+          event.stopPropagation();
+          close();
+        },
+        listen
+      );
+      input.addEventListener(
+        'change',
+        async () => {
+          const file = input.files[0];
+          if (!file) {
+            close();
+            return;
           }
-          gesture = { type: 'pinch', midpoint: mid, distance: nextDistance };
-        } else if (points.length === 1) {
-          const point = points[0];
-          if (gesture?.type === 'pan') panBy(point.x - gesture.point.x, point.y - gesture.point.y);
-          gesture = { type: 'pan', point: { ...point } };
-        }
-        updatePreview();
+          if (busy) return;
+          input.value = '';
+          setBusy(true);
+          setStatus('사진 불러오는 중…');
+          try {
+            sourceData = await this.prepareCoverSource(file, largeArtwork ? 1800 : 1200);
+            image = await this.loadCoverImage(sourceData);
+            settings = { zoom: 1, x: 50, y: 50 };
+            showCrop(true);
+            drawCrop();
+            setStatus('');
+          } catch (error) {
+            setStatus(error.message || '사진을 불러오지 못했습니다.');
+          } finally {
+            setBusy(false);
+            if (image) canvas.focus();
+          }
+        },
+        listen
+      );
+    }
+    const zoomBy = factor => {
+      settings.zoom = Math.max(1, Math.min(4, settings.zoom * factor));
+      drawCrop();
+    };
+    canvas.addEventListener(
+      'wheel',
+      event => {
+        if (!image || busy || !event.deltaY) return;
         event.preventDefault();
-      });
-      const finishCropPointer = event => {
-        pointers.delete(event.pointerId);
-        updateGestureBaseline();
-        if (!pointers.size) canvas.classList.remove('is-dragging');
-      };
-      canvas.addEventListener('pointerup', finishCropPointer);
-      canvas.addEventListener('pointercancel', finishCropPointer);
-      canvas.addEventListener('lostpointercapture', finishCropPointer);
-    }
-    document.getElementById(`${inputId}-reset-crop`)?.addEventListener('click', () => {
-      settings = { zoom: 1, x: 50, y: 50 };
-      updatePreview();
-    });
-    if (followCheckboxId) {
-      document.getElementById(followCheckboxId)?.addEventListener('change', event => {
-        if (event.target.checked) this.setCoverElement(preview, followAlbumPreviewData || '', icon);
-        else if (sourceImage) updatePreview();
-        else this.setCoverElement(preview, '', icon);
-      });
-    }
-    if (sourceImage) updatePreview();
+        zoomBy(event.deltaY < 0 ? 1.1 : 1 / 1.1);
+      },
+      { ...listen, passive: false }
+    );
+    canvas.addEventListener(
+      'keydown',
+      event => {
+        if (!image || busy || !['+', '=', '-'].includes(event.key)) return;
+        event.preventDefault();
+        zoomBy(event.key === '-' ? 1 / 1.1 : 1.1);
+      },
+      listen
+    );
+    this.bindCoverCropGestures(canvas, () => ({ image, settings }), drawCrop, lifetime.signal);
+    showCrop(false);
+    showMenu(false);
+    setBusy(false);
+    setStatus('');
+    dialog.classList.add('active');
+    dialog.showModal();
   }
 
-  renderCoverCrop(image, settings, canvas, asDataUrl = false) {
-    if (!image || !canvas) return '';
-    const context = canvas.getContext('2d');
-    if (!context) return '';
+  bindCoverCropGestures(canvas, getCrop, updatePreview, signal) {
+    canvas.style.touchAction = 'none';
+    const pointers = new Map();
+    const measure = () => {
+      const [first, second] = pointers.values();
+      if (!second) return { ...first, distance: 0 };
+      return {
+        x: (first.x + second.x) / 2,
+        y: (first.y + second.y) / 2,
+        distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y))
+      };
+    };
+    canvas.addEventListener(
+      'pointerdown',
+      event => {
+        if (!getCrop().image || event.button !== 0 || pointers.size >= 2) return;
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch (_) {}
+        canvas.classList.add('is-dragging');
+        event.preventDefault();
+      },
+      { signal }
+    );
+    canvas.addEventListener(
+      'pointermove',
+      event => {
+        if (!pointers.has(event.pointerId)) return;
+        const { image, settings } = getCrop();
+        const rect = canvas.getBoundingClientRect();
+        if (!image || !rect.width || !rect.height) return;
+        const before = measure();
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        const after = measure();
+        const { sx, sy, side } = this.getCoverCropRect(image, settings);
+        if (before.distance) settings.zoom = Math.max(1, Math.min(4, (settings.zoom * after.distance) / before.distance));
+        const size = Math.min(image.naturalWidth, image.naturalHeight) / settings.zoom;
+        const nextX = sx + ((before.x - rect.left) * side) / rect.width - ((after.x - rect.left) * size) / rect.width;
+        const nextY = sy + ((before.y - rect.top) * side) / rect.height - ((after.y - rect.top) * size) / rect.height;
+        settings.x = ((Math.max(0, Math.min(nextX, image.naturalWidth - size)) + size / 2) / image.naturalWidth) * 100;
+        settings.y = ((Math.max(0, Math.min(nextY, image.naturalHeight - size)) + size / 2) / image.naturalHeight) * 100;
+        updatePreview();
+        event.preventDefault();
+      },
+      { signal }
+    );
+    const release = event => {
+      pointers.delete(event.pointerId);
+      if (!pointers.size) canvas.classList.remove('is-dragging');
+    };
+    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      canvas.addEventListener(name, release, { signal });
+    }
+  }
+
+  getCoverCropRect(image, settings) {
     const width = image.naturalWidth;
     const height = image.naturalHeight;
     const side = Math.min(width, height) / Math.max(1, Number(settings.zoom) || 1);
@@ -2271,6 +2115,14 @@ class App {
     const centerY = height * (Math.max(0, Math.min(100, Number(settings.y) || 0)) / 100);
     const sx = Math.max(0, Math.min(maxX, centerX - side / 2));
     const sy = Math.max(0, Math.min(maxY, centerY - side / 2));
+    return { sx, sy, side };
+  }
+
+  renderCoverCrop(image, settings, canvas, asDataUrl = false) {
+    if (!image || !canvas) return '';
+    const context = canvas.getContext('2d');
+    if (!context) return '';
+    const { sx, sy, side } = this.getCoverCropRect(image, settings);
     context.clearRect(0, 0, canvas.width, canvas.height);
     context.drawImage(image, sx, sy, side, side, 0, 0, canvas.width, canvas.height);
     return asDataUrl ? canvas.toDataURL('image/jpeg', 0.9) : '';
@@ -2284,455 +2136,179 @@ class App {
       canvas.width = canvas.height = size;
       const data = this.renderCoverCrop(image, settings, canvas, true);
       if (data.length <= dataLimit || size <= 320) return data;
-      size = Math.max(320, Math.floor(size * .82));
+      size = Math.max(320, Math.floor(size * 0.82));
     }
   }
 
-  addPlaylistCoverButton(playlist) {
-    const actions =
-      document.querySelector(
-        '#view-playlist-detail .playlist-action-btns'
-      );
-
-    if (!actions) return;
-
-    let button =
-      document.getElementById(
-        'btn-playlist-cover-edit'
-      );
-
-    if (!button) {
-      button =
-        document.createElement('button');
-
-      button.id =
-        'btn-playlist-cover-edit';
-
-      button.className =
-        'btn-secondary clickable';
-
-      button.textContent =
-        '커버 변경';
-
-      actions.appendChild(button);
+  getPlaylistAutomaticCovers(playlist, artworkLookup) {
+    if (!playlist.trackIds.length) return [];
+    const covers = artworkLookup ?? this.buildArtworkLookup();
+    const images = new Set();
+    const albums = new Set();
+    for (const id of playlist.trackIds) {
+      const track = this.getTrackById(id);
+      if (!track) continue;
+      const albumId = this.albumIdForTrack(track);
+      if (albumId && albums.has(albumId)) continue;
+      const image = (albumId && covers.get(albumId)) || track.artworkData || '';
+      if (!image || images.has(image)) continue;
+      images.add(image);
+      if (albumId) albums.add(albumId);
+      if (images.size === 4) break;
     }
-
-    button.onclick =
-      () =>
-        this.openPlaylistCoverEditor(
-          playlist
-        );
+    return [...images];
   }
 
-  addPlaylistCoverButtonToMenu(
-    playlist
-  ) {
-    const host =
-      document
-        .getElementById(
-          'btn-pl-edit-name'
-        )
-        ?.parentElement;
-
-    if (!host) return;
-
-    host
-      .querySelector(
-        '.menu-cover'
-      )
-      ?.remove();
-
-    const button =
-      document.createElement('div');
-
-    button.className =
-      'sheet-menu-item clickable menu-cover';
-
-    button.innerHTML = `
-      <span class="material-symbols-rounded">
-        image
-      </span>
-      <span>
-        커버 변경하기
-      </span>
-    `;
-
-    button.onclick =
-      () => {
-        this.closeSheet(
-          'playlist-sheet-overlay'
-        );
-
-        this.openPlaylistCoverEditor(
-          playlist
-        );
-      };
-
-    host.insertBefore(
-      button,
-      document.getElementById(
-        'btn-pl-add-music'
-      )
+  getPlaylistCoverTiles(playlist) {
+    const tiles = playlist.coverTiles;
+    return Array.from({ length: 4 }, (_, index) =>
+      Array.isArray(tiles) && typeof tiles[index] === 'string' ? tiles[index] : ''
     );
+  }
+
+  playlistCoverMarkup(playlist, artworkLookup) {
+    const imageMarkup = data =>
+      data
+        ? `<img src="${escapeHtml(data)}" alt="">`
+        : '<span class="material-symbols-rounded" aria-hidden="true">queue_music</span>';
+    if (typeof playlist.coverData === 'string' && playlist.coverData) return imageMarkup(playlist.coverData);
+    const tiles = this.getPlaylistCoverTiles(playlist);
+    const automatic = this.getPlaylistAutomaticCovers(playlist, artworkLookup);
+    if (!tiles.some(Boolean) && automatic.length < 4) return imageMarkup(automatic[0]);
+    return `<div class="playlist-cover-grid">${tiles
+      .map((data, index) => `<div>${imageMarkup(data || automatic[index] || automatic[0])}</div>`)
+      .join('')}</div>`;
+  }
+
+  refreshPlaylistCover(playlist) {
+    const artwork = this._collectionDetail?.artwork;
+    if (this.state.activeView === 'playlist-detail' && this.state.activePlaylistId === playlist.id && artwork) {
+      artwork.innerHTML = this.playlistCoverMarkup(playlist);
+      this.updateCollectionDetailArtworkColor(this._collectionDetail);
+    }
+    this.renderAll();
   }
 
   openPlaylistCoverEditor(playlist) {
-    this.openCoverEditor({
-      title: '플레이리스트 커버 변경', inputId: 'playlist-cover-file', previewId: 'playlist-cover-preview',
-      icon: 'queue_music', currentData: playlist.coverData || '', sourceKey: `playlist:${playlist.id}`,
-      onSave: async ({ cropData }) => {
-        if (!cropData) { alert('이미지를 선택하거나 기존 사진을 조절해주세요.'); throw new Error('커버 이미지가 없습니다.'); }
-        playlist.coverData = cropData;
-        await this.storage.savePlaylist(playlist);
+    this.openCollectionCoverEditor({
+      title: '플레이리스트 커버 편집',
+      renderPreview: preview => {
+        preview.innerHTML = this.playlistCoverMarkup(playlist);
       },
-      afterSave: async () => {
-        this.openPlaylistDetail(playlist);
-        this.renderLibrary(document.getElementById('library-search-input')?.value || '');
-      }
+      hasCustomCover: Boolean(playlist.coverData) || this.getPlaylistCoverTiles(playlist).some(Boolean),
+      sourceKey: `playlist:${playlist.id}`,
+      onChange: async coverData => {
+        const coverTiles = coverData ? playlist.coverTiles : [];
+        await this.storage.savePlaylist({ ...playlist, coverData, coverTiles });
+        Object.assign(playlist, { coverData, coverTiles });
+      },
+      afterChange: () => this.refreshPlaylistCover(playlist)
     });
   }
 
-  openTrackCoverEditor(track) {
-    const currentTrack = this.getTrackById(track?.id) || track;
-    if (!currentTrack) return;
-    const followsAlbum = currentTrack.coverFollowsAlbum !== false;
-    const albumCover = this.getAlbumForTrack(currentTrack)?.coverData || '';
-    this.openCoverEditor({
-      title: '음악 커버 변경', inputId: 'track-cover-file', previewId: 'track-cover-preview', icon: 'music_note',
-      currentData: followsAlbum ? albumCover : (currentTrack.customCoverData || ''),
-      sourceDataFallback: currentTrack.customCoverData || '', sourceKey: `track:${currentTrack.id}`,
-      extraHTML: `<label class="custom-checkbox-label" style="margin:12px 0;"><input type="checkbox" id="track-cover-follow-album" ${followsAlbum ? 'checked' : ''}><span>앨범 커버를 따르기</span></label><p class="editor-help-text">켜면 해당 곡의 앨범 커버를 사용합니다. 끄면 직접 설정한 커버를 사용하며, 직접 설정한 커버가 없으면 기본 커버가 표시됩니다.</p>`,
-      followCheckboxId: 'track-cover-follow-album', followAlbumPreviewData: albumCover,
-      onSave: async ({ cropData, sourceData, followsAlbum: follow }) => {
-        const storedTrack = this.getTrackById(currentTrack.id) || currentTrack;
-        if (cropData && sourceData) storedTrack.customCoverData = cropData;
-        storedTrack.coverFollowsAlbum = !!follow;
-        await this.storage.saveTrack(storedTrack);
-        Object.assign(currentTrack, storedTrack);
+  openTrackCoverEditor(track, context) {
+    const current = this.getTrackById(track.id);
+    if (!current) return;
+    this.openCollectionCoverEditor({
+      title: '노래 커버 편집',
+      renderPreview: preview => this.setCoverElement(preview, this.getTrackArtworkData(current, null, context), 'music_note'),
+      hasCustomCover: current.coverFollowsAlbum === false && Boolean(current.customCoverData),
+      sourceKey: `track:${current.id}`,
+      onChange: async data => {
+        const changes = { customCoverData: data, coverFollowsAlbum: !data };
+        await this.storage.saveTrack({ ...current, ...changes });
+        Object.assign(current, changes);
+        for (const queued of this.state.queue) {
+          if (queued.id === current.id) Object.assign(queued, changes);
+        }
       },
-      afterSave: async () => {
+      afterChange: () => {
         this.renderAll();
+        document.querySelectorAll('.track-row[data-id]').forEach(row => {
+          if (row.dataset.id === current.id) {
+            this.setCoverElement(
+              row.querySelector('.track-artwork'),
+              this.getTrackArtworkData(current, null, { type: row.dataset.contextType, id: row.dataset.contextId }),
+              'music_note'
+            );
+          }
+        });
         this.syncNativeQueue();
         this.refreshQueueIfOpen();
+        if (this.state.currentTrackId === current.id) {
+          this.updatePlayerUI(current);
+          this.updateMediaSession(current);
+        }
       }
     });
   }
 
-  openTrackEditor(
-    track,
-    selectedIds = null
-  ) {
-    const ids =
-      selectedIds || [track.id];
-
-    const first = track;
-
-    const body = `
-      <div class="modal-body-scroll">
-
-        <p
-          style="color:var(--text-secondary);margin-bottom:10px">
-          ${
-            ids.length > 1
-              ? `${ids.length}곡에 적용됩니다.`
-              : '음악 정보를 수정합니다.'
-          }
-        </p>
-
-        <input
-          class="form-input"
-          id="edit-title"
-          value="${escapeHtml(first.title || '')}"
-          placeholder="곡 제목">
-
-        <input
-          class="form-input"
-          id="edit-artist"
-          value="${escapeHtml(first.artist || '')}"
-          placeholder="아티스트">
-
-        <input
-          class="form-input"
-          id="edit-genre"
-          value="${escapeHtml(first.genre || '')}"
-          placeholder="장르">
-
-        <input
-          class="form-input"
-          id="edit-year"
-          value="${escapeHtml(first.year || '')}"
-          placeholder="연도">
-
-        <input
-          class="form-input"
-          id="edit-track-number"
-          value="${escapeHtml(first.trackNumber || '')}"
-          placeholder="트랙 번호">
-
-        <input
-          class="form-input"
-          id="edit-disc-number"
-          value="${escapeHtml(first.discNumber || '')}"
-          placeholder="디스크 번호">
-
-        <textarea
-          class="form-input"
-          id="edit-comment"
-          placeholder="설명 / 메모">${escapeHtml(first.comment || '')}</textarea>
-
-      </div>
-    `;
-
-    this.showModal(
-      ids.length > 1
-        ? '선택한 음악 정보 편집'
-        : '음악 정보 편집',
-      body,
-      async () => {
-        const data = {
-          title:
-            document.getElementById(
-              'edit-title'
-            ).value.trim(),
-
-          artist:
-            document.getElementById(
-              'edit-artist'
-            ).value.trim(),
-
-          genre:
-            document.getElementById(
-              'edit-genre'
-            ).value.trim(),
-
-          year:
-            document.getElementById(
-              'edit-year'
-            ).value.trim(),
-
-          trackNumber:
-            document.getElementById(
-              'edit-track-number'
-            ).value.trim(),
-
-          discNumber:
-            document.getElementById(
-              'edit-disc-number'
-            ).value.trim(),
-
-          comment:
-            document.getElementById(
-              'edit-comment'
-            ).value.trim()
-        };
-
-        const editedTracks = [];
-        for (const id of ids) {
-          const t = this.getTrackById(id);
-
-          if (!t) continue;
-
-          Object.entries(data)
-            .forEach(([key, value]) => {
-              if (
-                ids.length === 1 ||
-                value !== ''
-              ) {
-                t[key] = value;
-              }
-            });
-
-          editedTracks.push(t);
+  openTrackEditor(track, context) {
+    const initial = { name: track.title || '', artist: track.artist || '', genre: track.genre || '', date: track.releaseDate || '' };
+    openCollectionDetails(this, {
+      ...initial,
+      title: '노래 정보 편집',
+      nameLabel: '제목',
+      showDescription: false,
+      drawCover: art => this.setCoverElement(art, this.getTrackArtworkData(track, null, context), 'music_note'),
+      editCover: () => this.openTrackCoverEditor(track, context),
+      extraFields: `<label>아티스트 이름<input name="artist" value="${escapeHtml(initial.artist)}"></label>
+        <label>장르<input name="genre" value="${escapeHtml(initial.genre)}"></label>
+        <label>발매일<input type="date" name="date" min="0001-01-01" max="9999-12-31" value="${escapeHtml(initial.date)}"></label>`,
+      save: async values => {
+        const patch = {};
+        for (const [field, key] of Object.entries({ name: 'title', artist: 'artist', genre: 'genre', date: 'releaseDate' })) {
+          const value = values[field].trim();
+          if (value !== initial[field] && (field !== 'name' || value)) patch[key] = value;
         }
-        await this.storage.saveTracks(editedTracks);
-
-        this.state.tracks =
-          await this.storage.getAllTracks();
-
-        document
-          .getElementById(
-            'modal-overlay'
-          )
-          .classList.remove('active');
-
-        this.renderAll();
-
-        this.toggleSelectionMode(false);
+        const current = this.getTrackById(track.id);
+        if (!current) return;
+        const edited = { ...current, ...patch };
+        await this.storage.saveTrack(edited);
+        const replace = item => item.id === edited.id ? edited : item;
+        this.state.tracks = this.state.tracks.map(replace);
+        this.state.queue = this.state.queue.map(replace);
+        await this.storage.saveStateEntries([{ key: 'queue', value: this.state.queue }]);
+        this.syncNativeQueue();
+        this.refreshQueueIfOpen();
+        if (this.state.currentTrackId === edited.id) {
+          this.updatePlayerUI(edited);
+          this.updateMediaSession(edited);
+        }
+        this.refreshTrackViews();
       }
-    );
+    });
   }
 
+  refreshTrackViews() {
+    const view = this.state.activeView;
+    if (!view.endsWith('-detail')) return this.renderAll();
+    const options = { rememberBack: false, restore: this.captureViewPosition() };
+    if (view === 'album-detail') {
+      if (!this.openAlbumDetail(this.state.albumDetailId, options)) this.navigateBackFromDetail();
+    } else if (view === 'artist-detail') this.openArtistDetail(this.state.artistDetailId, options);
 
-  async openFileInfo(track) {
-    let context = null;
-    let bitrate =
-      '확인 불가';
-
-    let sampleRate =
-      '확인 불가';
-
-    let channels =
-      '확인 불가';
-
-    try {
-      if (window.AudioContext && (track.fileBlob || track.filePath)) {
-        context = new AudioContext();
-        const fileBlob = track.fileBlob || await NativeMusicStorage.readAsBlob(track.filePath, track.fileType);
-
-        const buffer =
-          await context.decodeAudioData(
-            await fileBlob.arrayBuffer()
-          );
-
-        sampleRate =
-          `${buffer.sampleRate.toLocaleString()} Hz`;
-
-        channels =
-          `${buffer.numberOfChannels}ch`;
-
-        if (track.duration) {
-          bitrate =
-            `약 ${Math.round(
-              (track.fileBlob?.size || track.fileSize || fileBlob.size) *
-              8 /
-              track.duration /
-              1000
-            )} kbps`;
-        }
-
-      }
-    } catch (_) {
-      if (track.duration) {
-        bitrate =
-          `약 ${Math.round(
-            (track.fileBlob?.size || track.fileSize || 0) *
-            8 /
-            track.duration /
-            1000
-          )} kbps`;
-      }
-    } finally {
-      if (context) {
-        try { await context.close(); } catch (_) {}
-      }
+    else if (view === 'playlist-detail') {
+      const playlist = this.getPlaylist(this.state.activePlaylistId);
+      if (playlist) this.openPlaylistDetail(playlist, options);
     }
-
-    const date =
-      track.addedAt
-        ? new Date(
-            track.addedAt
-          ).toLocaleString('ko-KR')
-        : '-';
-
-    this.showModal(
-      '음악 파일 정보',
-      `
-        <div class="modal-body-scroll">
-
-          <div class="info-grid">
-
-            <div class="info-item">
-              <small>파일명</small>
-              ${escapeHtml(
-                track.fileName || '-'
-              )}
-            </div>
-
-            <div class="info-item">
-              <small>형식</small>
-              ${escapeHtml(
-                track.fileType || '-'
-              )}
-            </div>
-
-            <div class="info-item">
-              <small>파일 크기</small>
-              ${formatBytes(
-                track.fileSize ||
-                track.fileBlob?.size ||
-                0
-              )}
-            </div>
-
-            <div class="info-item">
-              <small>재생 시간</small>
-              ${formatTime(
-                track.duration || 0
-              )}
-            </div>
-
-            <div class="info-item">
-              <small>비트레이트</small>
-              ${bitrate}
-            </div>
-
-            <div class="info-item">
-              <small>샘플레이트</small>
-              ${sampleRate}
-            </div>
-
-            <div class="info-item">
-              <small>채널</small>
-              ${channels}
-            </div>
-
-            <div class="info-item">
-              <small>추가 날짜</small>
-              ${date}
-            </div>
-
-            <div
-              class="info-item"
-              style="grid-column:1/-1">
-
-              <small>파일 경로</small>
-
-              ${escapeHtml(
-                track.filePath ||
-                (track.folderPath
-                  ? `${track.folderPath}/${track.fileName || ''}`
-                  : `앱 내부 저장소 / ${track.fileName || ''}`)
-              )}
-
-            </div>
-
-          </div>
-
-        </div>
-      `,
-      null
-    );
-
-    document
-      .getElementById(
-        'btn-modal-confirm'
-      )
-      .style.display = 'none';
   }
 
   async setViewMode(mode) {
-    this.state.activeViewMode =
-      mode;
+    this.state.activeViewMode = mode;
 
-    await this.storage.saveStateKey(
-      'viewMode',
-      mode
-    );
+    await this.storage.saveStateKey('viewMode', mode);
 
     this.applyViewModeUI();
 
-    this.renderLibrary(
-      document.getElementById(
-        'library-search-input'
-      ).value
-    );
+    this.renderLibrary(document.getElementById('library-search-input').value);
   }
 
   applyViewModeUI() {
     const toggle = document.getElementById('btn-library-layout');
     const grid = this.state.activeViewMode === 'grid';
     toggle.setAttribute('aria-label', grid ? '목록 보기' : '그리드 보기');
-    toggle.firstElementChild.textContent = grid ? 'view_list' : 'grid_view';
+    toggle.querySelector('use').setAttribute('href', grid ? '#icon-list' : '#icon-grid');
   }
 
   handleFileImport(e) {
@@ -2740,10 +2316,7 @@ class App {
       e.target.value = '';
       return;
     }
-    const files =
-      Array.from(
-        e.target.files
-      );
+    const files = Array.from(e.target.files);
 
     if (!files.length) {
       return;
@@ -2753,118 +2326,82 @@ class App {
     const timestamp = Date.now();
     const suffixCount = 36 ** 5;
     let suffix = Math.floor(Math.random() * suffixCount);
-    const pendingTracks =
-      files.map(file => {
-        let id;
-        do {
-          id = `track_${timestamp}_${suffix.toString(36)}`;
-          suffix = (suffix + 1) % suffixCount;
-        } while (usedIds.has(id));
-        usedIds.add(id);
-        let title =
-          file.name.replace(
-            /\.[^/.]+$/,
-            ''
-          );
+    const pendingTracks = files.map(file => {
+      let id;
+      do {
+        id = `track_${timestamp}_${suffix.toString(36)}`;
+        suffix = (suffix + 1) % suffixCount;
+      } while (usedIds.has(id));
+      usedIds.add(id);
+      let title = file.name.replace(/\.[^/.]+$/, '');
 
-        let artist =
-          'Unknown Artist';
+      let artist = 'Unknown Artist';
 
-        if (title.includes('-')) {
-          const parts =
-            title.split('-');
+      if (title.includes('-')) {
+        const parts = title.split('-');
 
-          artist =
-            parts[0].trim();
+        artist = parts[0].trim();
 
-          title =
-            parts
-              .slice(1)
-              .join('-')
-              .trim();
-        }
+        title = parts.slice(1).join('-').trim();
+      }
 
-        return {
-          id,
+      return {
+        id,
 
-          title,
-          artist,
+        title,
+        artist,
 
-          album: '',
-          albumArtist: '',
-          genre: '',
-          year: '',
-          trackNumber: '',
-          discNumber: '',
-          comment: '',
+        album: '',
+        albumArtist: '',
+        genre: '',
+        year: '',
+        trackNumber: '',
+        discNumber: '',
+        comment: '',
 
-          artworkData: '',
+        artworkData: '',
 
-          duration: 0,
+        duration: 0,
 
-          addedAt:
-            Date.now(),
+        addedAt: Date.now(),
 
-          playCount: 0,
-          lastPlayedAt: null,
+        playCount: 0,
+        lastPlayedAt: null,
 
-          fileName:
-            file.name,
+        fileName: file.name,
 
-          fileType:
-            file.type ||
-            'audio/*',
+        fileType: file.type || 'audio/*',
 
-          fileSize:
-            file.size,
+        fileSize: file.size,
 
-          folderPath:
-            file.webkitRelativePath
-              ? file.webkitRelativePath.split('/').slice(0, -1).join('/')
-              : '',
 
-          filePath:
-            file.webkitRelativePath ||
-            file.name,
+        filePath: file.webkitRelativePath || file.name,
 
-          folderName:
-            file.webkitRelativePath
-              ? file.webkitRelativePath
-                  .split('/')
-                  .slice(0, -1)
-                  .join('/')
-              : '추가된 음악',
 
-          fileBlob:
-            file,
+        fileBlob: file,
 
-          _checked: true
-        };
-      });
+        _checked: true
+      };
+    });
 
-    this.openAddMusicModal(
-      pendingTracks
-    );
+    this.openAddMusicModal(pendingTracks);
 
     e.target.value = '';
   }
 
-  openAddMusicModal(
-    pendingTracks
-  ) {
-    const renderList =
-      tracks => {
-        if (!tracks.length) {
-          return `
+  openAddMusicModal(pendingTracks) {
+    const renderList = tracks => {
+      if (!tracks.length) {
+        return `
             <p class="empty-state">
               검색 결과가 없습니다.
             </p>
           `;
-        }
+      }
 
-        return tracks
-          .map(
-            t => `
+      return tracks
+        .map(
+          t => `
               <label class="custom-checkbox-label">
 
                 <input
@@ -2896,9 +2433,7 @@ class App {
                     class="truncate"
                     style="font-weight:500">
 
-                    ${escapeHtml(
-                      t.title
-                    )}
+                    ${escapeHtml(t.title)}
 
                   </div>
 
@@ -2908,9 +2443,7 @@ class App {
                       font-size:.8rem;
                       color:var(--text-secondary)">
 
-                    ${escapeHtml(
-                      t.artist
-                    )}
+                    ${escapeHtml(t.artist)}
 
                   </div>
 
@@ -2918,9 +2451,9 @@ class App {
 
               </label>
             `
-          )
-          .join('');
-      };
+        )
+        .join('');
+    };
 
     const bodyHtml = `
       <div
@@ -2957,9 +2490,7 @@ class App {
             gap:8px;
             overflow-y:auto">
 
-          ${renderList(
-            pendingTracks
-          )}
+          ${renderList(pendingTracks)}
 
         </div>
 
@@ -2995,10 +2526,7 @@ class App {
       } finally {
         this.musicImportInProgress = false;
         confirm.disabled = cancel.disabled = search.disabled = list.inert = false;
-        confirm.onclick = null;
-        document.getElementById('modal-body').replaceChildren();
-        document.getElementById('modal-overlay').classList.remove('active');
-        this.sendNativeMessage('overlay', { open: false, type: 'modal' });
+        this.closeMusicImport();
       }
 
       this.renderAll();
@@ -3009,7 +2537,7 @@ class App {
       }
     };
 
-    this.showModal('음악 추가', bodyHtml, saveSelection);
+    this.showMusicImport(bodyHtml, saveSelection);
     const list = document.getElementById('pending-list-container');
     list.addEventListener('change', event => {
       const input = event.target;
@@ -3018,8 +2546,8 @@ class App {
     });
     document.getElementById('pending-search-input').addEventListener('input', event => {
       const query = event.target.value.toLowerCase();
-      const filtered = pendingTracks.filter(track =>
-        track.title.toLowerCase().includes(query) || track.artist.toLowerCase().includes(query)
+      const filtered = pendingTracks.filter(
+        track => track.title.toLowerCase().includes(query) || track.artist.toLowerCase().includes(query)
       );
       list.innerHTML = renderList(filtered);
     });
@@ -3034,8 +2562,8 @@ class App {
       if (NativeMusicStorage.isAvailable()) {
         importedPath = await NativeMusicStorage.importFile(fileBlob, track.id);
         track.filePath = importedPath;
-        track.folderPath = 'Music';
-        track.folderName = 'AuraSound Music';
+
+
         track.duration = NativeMusicStorage.getDuration(importedPath);
       } else {
         try {
@@ -3062,6 +2590,13 @@ class App {
     this.state.tracks.push(track);
   }
 
+  async recordTrackPlay(track, source) {
+    track.playCount = (track.playCount || 0) + 1;
+    track.lastPlayedAt = Date.now();
+    await this.storage.saveTrack(track);
+    this.recordShortcutPlay(source, track);
+  }
+
   normalizePlaybackContext(sourceContext, track) {
     const source = sourceContext && typeof sourceContext === 'object' ? sourceContext : {};
     const trackTitle = (track?.title || '').trim();
@@ -3069,10 +2604,10 @@ class App {
     const trackAlbum = (track?.album || '').trim();
     let type = source.type;
 
-    if (!['playlist', 'artist', 'album', 'library', 'folder'].includes(type)) {
-      const playlist = this.state.playlists.find(item => item.id === source.id);
+    if (!['playlist', 'artist', 'album', 'library', 'search'].includes(type)) {
+      const playlist = this.getPlaylist(source.id);
       if (Array.isArray(source.trackIds) || playlist) type = 'playlist';
-      else if (String(source.id || '').startsWith('folder_')) type = 'folder';
+
       else if (String(source.id || '').startsWith('artist:') || (source.name && source.name === trackArtist)) type = 'artist';
       else if (source.name && source.name === trackAlbum) type = 'album';
       else type = 'library';
@@ -3080,90 +2615,77 @@ class App {
 
     let name = (source.name || '').trim();
     if (type === 'playlist') {
-      const playlist = this.state.playlists.find(item => item.id === source.id);
+      const playlist = this.getPlaylist(source.id);
       name = (playlist?.name || name || '플레이리스트').trim();
     } else if (type === 'artist') {
       name = (name || trackArtist || trackTitle).trim();
     } else if (type === 'album') {
-      const album = source.id ? this.getAlbumGroups().find(item => item.id === source.id) : null;
+      const album = this.getAlbumById(source.id);
       name = (album?.name || name || trackAlbum || trackTitle).trim();
-    } else if (type === 'folder') {
-      name = (name || trackTitle).trim();
     } else {
-      type = 'library';
       name = trackTitle;
     }
 
     return { ...source, type, name, id: source.id ?? null };
   }
 
-  async playTrack(
-    track,
-    queueList = [],
-    index = 0,
-    sourceContext = null
-  ) {
-    const playbackRequest = this.browserAudio ? (this.browserPlaybackRequest || 0) + 1 : null;
-    if (this.browserAudio) this.browserPlaybackRequest = playbackRequest;
-    this.state.currentTrackId =
-      track.id;
-    this.state.currentPlaybackPosition = 0;
+  async playTrack(track, queueList = [], index = 0, sourceContext = null, startShuffled = false) {
+    const request = ++this.playbackRequest;
     const loaded = await this.player.loadTrack(track, 0, { skipNativeLoad: true });
-    if (loaded === false || (this.browserAudio && this.browserPlaybackRequest !== playbackRequest)) return;
+    if (loaded === false || request !== this.playbackRequest) return;
+    this.state.currentTrackId = track.id;
+    this.state.currentPlaybackPosition = 0;
+    if (startShuffled) this.state.isShuffle = true;
 
-    this.state.queue =
-      queueList.length
-        ? queueList
-        : [track];
-
-    this.state.queueIndex =
-      index;
+    if (!queueList.length) {
+      queueList = [track];
+      index = 0;
+    }
+    if (startShuffled || (this.state.isShuffle && queueList !== this.state.queue)) {
+      this.shuffleSource = queueList.map(item => item.id);
+      const positions = queueList.map((_, i) => i);
+      positions.splice(index, 1);
+      this.shuffleTracks(positions);
+      this.shufflePositions = [index, ...positions];
+      queueList = this.shufflePositions.map(i => queueList[i]);
+      index = 0;
+    }
+    this.state.queue = queueList;
+    this.state.queueIndex = index;
 
     let normalizedPlaybackContext = this.normalizePlaybackContext(sourceContext, track);
     this.state.playbackContext = normalizedPlaybackContext;
 
     if (normalizedPlaybackContext.type === 'playlist') {
-      const sourcePlaylist = this.state.playlists.find(playlist => playlist.id === normalizedPlaybackContext.id);
+      const sourcePlaylist = this.getPlaylist(normalizedPlaybackContext.id);
       if (sourcePlaylist) {
         sourcePlaylist.lastPlayedAt = Date.now();
         normalizedPlaybackContext = { ...sourcePlaylist, type: 'playlist' };
         this.state.playbackContext = normalizedPlaybackContext;
         await this.storage.savePlaylist(sourcePlaylist);
+        if (request !== this.playbackRequest) return;
       }
     }
 
-    this.syncNativeQueue();
+    this.syncNativeQueue({ restart: true });
 
-    track.playCount =
-      (track.playCount || 0) + 1;
+    await this.recordTrackPlay(track, normalizedPlaybackContext);
 
-    track.lastPlayedAt =
-      Date.now();
-
-    await this.storage.saveTrack(
-      track
-    );
-
-    if (this.browserAudio && this.browserPlaybackRequest !== playbackRequest) return;
+    if (request !== this.playbackRequest) return;
     await this.storage.saveStateEntries([
       { key: 'lastTrackId', value: track.id },
       { key: 'lastPlaybackPosition', value: 0 },
-      { key: 'queue', value: this.state.queue },
-      { key: 'queueIndex', value: this.state.queueIndex },
-      { key: 'sourcePlaylist', value: this.state.playbackContext }
+      { key: 'sourcePlaylist', value: this.state.playbackContext },
+      ...this.queueStateEntries()
     ]);
 
-    if (this.browserAudio && this.browserPlaybackRequest !== playbackRequest) return;
+    if (request !== this.playbackRequest) return;
     this.player.play();
 
-    this.updatePlayerUI(
-      track
-    );
+    this.updatePlayerUI(track);
     this.refreshQueueIfOpen();
 
-    this.updateMediaSession(
-      track
-    );
+    this.updateMediaSession(track);
 
     this.renderHome();
   }
@@ -3173,23 +2695,10 @@ class App {
       return;
     }
 
-    let nextIdx =
-      this.state.queueIndex + 1;
+    let nextIdx = this.state.queueIndex + 1;
 
-    if (this.state.isShuffle) {
-      nextIdx =
-        Math.floor(
-          Math.random() *
-          this.state.queue.length
-        );
-    } else if (
-      nextIdx >=
-      this.state.queue.length
-    ) {
-      if (
-        this.state.repeatMode ===
-        'all'
-      ) {
+    if (nextIdx >= this.state.queue.length) {
+      if (this.state.repeatMode === 'all') {
         nextIdx = 0;
       } else if (force) {
         nextIdx = 0;
@@ -3198,12 +2707,7 @@ class App {
       }
     }
 
-    this.playTrack(
-      this.state.queue[nextIdx],
-      this.state.queue,
-      nextIdx,
-      this.state.playbackContext
-    );
+    this.playTrack(this.state.queue[nextIdx], this.state.queue, nextIdx, this.state.playbackContext);
   }
 
   playPrev() {
@@ -3211,20 +2715,13 @@ class App {
       return;
     }
 
-    let prevIdx =
-      this.state.queueIndex - 1;
+    let prevIdx = this.state.queueIndex - 1;
 
     if (prevIdx < 0) {
-      prevIdx =
-        this.state.queue.length - 1;
+      prevIdx = this.state.queue.length - 1;
     }
 
-    this.playTrack(
-      this.state.queue[prevIdx],
-      this.state.queue,
-      prevIdx,
-      this.state.playbackContext
-    );
+    this.playTrack(this.state.queue[prevIdx], this.state.queue, prevIdx, this.state.playbackContext);
   }
 
   getTrackById(id) {
@@ -3245,40 +2742,30 @@ class App {
   }
 
   getPlaylist(id) {
-    return this.state.playlists.find(
-      p => p.id === id
-    );
+    return this.state.playlists.find(p => p.id === id);
   }
 
   switchView(viewName, { restore } = {}) {
+    const isBrowseTab = ['home', 'library', 'search'].includes(viewName);
+    if (viewName !== 'playlist-detail' && this.playlistSelection) this.setPlaylistSelecting(false);
     if (viewName === 'settings' && this.state.activeView !== 'settings') {
       this.settingsReturnView = this.captureViewPosition();
     }
-    if (
-      this.state.activeView !==
-      viewName
-    ) {
-      this.state.previousView =
-        this.state.activeView;
+    if (this.state.activeView !== viewName) {
+      this.state.previousView = this.state.activeView;
     }
 
-    if (!restore && ['home', 'library'].includes(viewName) && this.state.activeView !== viewName) {
+    if (!restore && isBrowseTab && this.state.activeView !== viewName) {
       this.state.detailBackStack = [];
       this.state.detailBackView = viewName;
     }
 
-    this.state.activeView =
-      viewName;
+    this.state.activeView = viewName;
 
     this.sendNativeMessage('view', { view: viewName });
 
-    document
-      .querySelectorAll('.view')
-      .forEach(v =>
-        v.classList.remove('active')
-      );
+    document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
 
-    const isBrowseTab = viewName === 'home' || viewName === 'library';
     if (isBrowseTab) this.state.activeTab = viewName;
     const activeTab = this.state.activeTab || 'home';
     document.querySelectorAll('.nav-btn[data-target-view]').forEach(button => {
@@ -3292,7 +2779,8 @@ class App {
     document.getElementById('app-header')?.classList.toggle('hidden', settings);
     document.getElementById('settings-app-header')?.classList.toggle('hidden', !settings);
     const browseTitle = document.getElementById('browse-header-title');
-    if (browseTitle) browseTitle.textContent = activeTab === 'library' ? '보관함' : '홈';
+    if (browseTitle) browseTitle.textContent = activeTab === 'library' ? '내 라이브러리' : activeTab === 'search' ? '검색' : '홈';
+    if (viewName === 'search') this.browse.search();
     document.getElementById('library-header-actions')?.classList.toggle('hidden', viewName !== 'library');
     document.getElementById('library-header-filters')?.classList.toggle('hidden', viewName !== 'library');
 
@@ -3305,11 +2793,7 @@ class App {
     }
 
     if (viewName === 'library') {
-      this.renderLibrary(
-        document.getElementById(
-          'library-search-input'
-        ).value
-      );
+      this.renderLibrary(document.getElementById('library-search-input').value);
     }
 
     if (viewName === 'settings') {
@@ -3377,32 +2861,40 @@ class App {
         dragging = false;
       });
 
-      target.addEventListener('pointermove', event => {
-        if (event.pointerId !== pointerId) return;
-        const dx = event.clientX - startX;
-        const dy = event.clientY - startY;
-        if (!dragging) {
-          if (dx > -8 || Math.abs(dx) <= Math.abs(dy)) return;
-          dragging = true;
-          try { target.setPointerCapture(pointerId); } catch (_) {}
-        }
-        const progress = Math.min(1, Math.max(0, -dx / Math.max(1, width)));
-        const shift = Math.min(0, Math.max(-width, dx));
-        const appShift = width * (1 - progress);
-        const appScale = 1 - .015 * (1 - progress);
-        drawer.style.transition = 'none';
-        appShell.style.transition = 'none';
-        drawer.style.transform = `translate3d(${shift}px,0,0)`;
-        appShell.style.transform = `translate3d(${appShift}px,0,0) scale(${appScale})`;
-        event.preventDefault();
-      }, { passive: false });
+      target.addEventListener(
+        'pointermove',
+        event => {
+          if (event.pointerId !== pointerId) return;
+          const dx = event.clientX - startX;
+          const dy = event.clientY - startY;
+          if (!dragging) {
+            if (dx > -8 || Math.abs(dx) <= Math.abs(dy)) return;
+            dragging = true;
+            try {
+              target.setPointerCapture(pointerId);
+            } catch (_) {}
+          }
+          const progress = Math.min(1, Math.max(0, -dx / Math.max(1, width)));
+          const shift = Math.min(0, Math.max(-width, dx));
+          const appShift = width * (1 - progress);
+          const appScale = 1 - 0.015 * (1 - progress);
+          drawer.style.transition = 'none';
+          appShell.style.transition = 'none';
+          drawer.style.transform = `translate3d(${shift}px,0,0)`;
+          appShell.style.transform = `translate3d(${appShift}px,0,0) scale(${appScale})`;
+          event.preventDefault();
+        },
+        { passive: false }
+      );
 
       const finish = event => {
         if (event.pointerId !== pointerId) return;
         const dx = event.clientX - startX;
         pointerId = null;
-        try { target.releasePointerCapture(event.pointerId); } catch (_) {}
-        if (dragging && dx < -Math.min(96, width * .22)) {
+        try {
+          target.releasePointerCapture(event.pointerId);
+        } catch (_) {}
+        if (dragging && dx < -Math.min(96, width * 0.22)) {
           this.closeProfileDrawer(true);
         } else if (dragging) {
           drawer.style.transition = 'transform .28s cubic-bezier(.32,.72,0,1)';
@@ -3481,11 +2973,16 @@ class App {
     if (search) search.querySelector('button').classList.toggle('hidden', !search.querySelector('input').value.trim());
     const artwork = view.querySelector('.playlist-cover-large, .detail-artist-banner');
     const detail = {
-      view, navigation, artwork,
+      view,
+      navigation,
+      artwork,
       searchAboveCover: view.querySelector('.detail-search-panel--above-cover'),
       isArtist: view.classList.contains('collection-detail--artist'),
       actions: navigation.querySelector('.detail-nav-right'),
       more: navigation.querySelector('.detail-more'),
+      playButton: navigation.querySelector('.btn-primary-play'),
+      scrollDrivenPlay: CSS.supports('timeline-scope: --detail-scroll') && CSS.supports('animation-range: 0px 1px'),
+      scroller: view.closest('.content-area'),
       playAnchor: view.querySelector('.detail-play-slot, .playlist-action-btns .btn-primary-play'),
       title: view.querySelector('.playlist-meta-info .track-title-viewport'),
       cover: view.querySelector('.playlist-detail-header')
@@ -3504,21 +3001,26 @@ class App {
       const original = await this.loadCoverImage(source.sourceData);
       if (this._collectionDetail !== detail || image.parentElement !== detail.artwork) return;
       const settings = source.settings || {};
-      // An imported backup can replace the cover while an older crop source remains on this device.
       const savedCrop = image.getAttribute('src');
       const preview = document.createElement('canvas');
       preview.width = preview.height = 320;
-      if (savedCrop !== this.renderArtistCover(original, settings, 768, 88_000)
-        && savedCrop !== this.renderCoverCrop(original, settings, preview, true)) return;
+      if (
+        savedCrop !== this.renderArtistCover(original, settings, 768, 88_000) &&
+        savedCrop !== this.renderCoverCrop(original, settings, preview, true)
+      )
+        return;
       const banner = await this.loadCoverImage(this.renderArtistCover(original, settings, 1200));
-      if (this._collectionDetail !== detail || image.parentElement !== detail.artwork || banner.naturalWidth <= image.naturalWidth) return;
+      if (
+        this._collectionDetail !== detail ||
+        image.parentElement !== detail.artwork ||
+        banner.naturalWidth <= image.naturalWidth
+      )
+        return;
       banner.alt = '';
       banner.dataset.bannerResolution = 'true';
       image.replaceWith(banner);
       this.updateCollectionDetailArtworkColor(detail);
-    } catch {
-      // The saved cover is still available when its editable source cannot be loaded.
-    }
+    } catch {}
   }
 
   updateCollectionDetailArtworkColor(detail) {
@@ -3529,7 +3031,7 @@ class App {
     const image = artwork.querySelector('img');
     if (!image) return;
     const applyColor = () => {
-      if (this._collectionDetail !== detail || image.parentElement !== artwork || !image.naturalWidth) return;
+      if (this._collectionDetail !== detail || !artwork.contains(image) || !image.naturalWidth) return;
       const color = this.sampleArtworkColor(image);
       if (color) {
         view.style.setProperty('--detail-artwork-color', color);
@@ -3545,7 +3047,20 @@ class App {
 
   updateCollectionDetailScroll() {
     if (!this._collectionDetail) return;
-    const { view, navigation, actions, more, playAnchor, cover, artwork, title, isArtist, searchAboveCover } = this._collectionDetail;
+    const {
+      view,
+      navigation,
+      actions,
+      more,
+      playAnchor,
+      playButton,
+      scroller,
+      cover,
+      artwork,
+      title,
+      isArtist,
+      searchAboveCover
+    } = this._collectionDetail;
     const bar = navigation.getBoundingClientRect();
     const destination = actions.getBoundingClientRect();
     const origin = playAnchor.getBoundingClientRect();
@@ -3562,12 +3077,26 @@ class App {
     const titleCenter = titleRect.top + titleHeight / 2;
     const barCenter = destination.top + destination.height / 2;
     const titleOffset = Math.min(bar.height, Math.max(0, titleCenter - barCenter));
-    const pinDistance = artworkHeight * .32;
-    const released = Math.max(0, heroOffset - pinDistance);
-    const coverProgress = isArtist
-      ? smoothProgress(released / (artworkHeight - pinDistance))
-      : Math.min(1, heroOffset / (artworkHeight * .82));
-    // The album and artist buttons begin travelling on the first scroll pixel.
+    const artworkTravel = Math.min(1, heroOffset / artworkHeight);
+    let coverProgress = isArtist ? smoothProgress(artworkTravel) : Math.min(1, heroOffset / (artworkHeight * 0.82));
+    if (searchAboveCover) {
+      if (scroller)
+        searchAboveCover.style.setProperty(
+          '--playlist-search-opacity',
+          String(1 - smoothProgress(scroller.scrollTop / Math.max(1, searchAboveCover.offsetHeight)))
+        );
+      const shrinkLimit = artworkHeight * 0.64;
+      const shrink = Math.min(heroOffset, shrinkLimit);
+      coverProgress = smoothProgress((heroOffset - shrinkLimit) / (artworkHeight - shrinkLimit));
+      if (this._collectionDetail.scrollDrivenPlay) {
+        artwork.style.setProperty('--shrink-distance', `${shrinkLimit}px`);
+        artwork.style.setProperty('--shrink-start', `${searchAboveCover.offsetHeight}px`);
+        artwork.style.setProperty('--shrink-end', `${searchAboveCover.offsetHeight + artworkHeight}px`);
+      } else {
+        view.style.setProperty('--playlist-cover-offset', `${shrink}px`);
+        view.style.setProperty('--playlist-cover-scale', String(1 - shrink / artworkHeight));
+      }
+    }
     const travel = searchAboveCover ? collapse : Math.min(1, heroOffset / Math.max(1, remainingY + heroOffset));
     navigation.style.setProperty('--detail-nav-travel', String(travel));
     navigation.style.setProperty('--detail-collapse', String(collapse));
@@ -3576,25 +3105,114 @@ class App {
     view.style.setProperty('--detail-title-progress', String(titleProgress));
     navigation.style.setProperty('--detail-title-offset', `${titleOffset}px`);
     view.style.setProperty('--detail-cover-progress', String(coverProgress));
-    if (searchAboveCover) {
-      const shrink = Math.min(heroOffset, artworkHeight * .64);
-      view.style.setProperty('--playlist-cover-offset', `${shrink}px`);
-      view.style.setProperty('--playlist-cover-scale', String(1 - shrink / artworkHeight));
-    } else if (isArtist) {
-      view.style.setProperty('--artist-cover-clip', `${Math.min(artworkHeight, heroOffset)}px`);
-      view.style.setProperty('--artist-cover-scale', String(1 + .055 * (1 - smoothProgress(heroOffset / pinDistance))));
+    if (isArtist) {
+      artwork.style.setProperty('--artist-cover-clip', `${artworkTravel * 100}%`);
+      view.style.setProperty('--artist-cover-scale', String(1.1 - 0.22 * artworkTravel));
+    } else {
+      more.inert = collapse >= 0.98;
+      if (playButton) {
+        const distance = Math.max(0, remainingY + scroller.scrollTop);
+        playButton.classList.toggle('is-pinned', remainingY <= 0);
+        playButton.style.setProperty('--play-right', `${bar.right - origin.right}px`);
+        playButton.style.setProperty('--play-distance', `${distance}px`);
+        const offset = this._collectionDetail.scrollDrivenPlay
+          ? distance
+          : Math.max(0, distance - Math.max(0, scroller.scrollTop));
+        playButton.style.setProperty('--play-offset', `${offset}px`);
+      }
     }
-    if (!isArtist) {
-      navigation.style.setProperty('--detail-play-x', `${origin.right - destination.right}px`);
-      navigation.style.setProperty('--detail-play-y', `${destinationY - destination.top - destination.height / 2 + Math.max(0, remainingY)}px`);
-      more.inert = collapse >= .98;
-      navigation.classList.add('detail-positioned');
+  }
+
+  detailPullRegion(content, target, y) {
+    if (target.closest('.playlist-detail-header, .playlist-detail-tools, .detail-search-panel, .detail-artist-banner'))
+      return null;
+    const active = content.querySelector('.collection-detail.active .detail-track-region');
+    return active && content.contains(target) && y >= active.getBoundingClientRect().top ? active : null;
+  }
+
+  setDetailPull(region, distance, height) {
+    if (!region) return;
+    region.classList.toggle('is-pulling', !!distance);
+    if (distance && height > 0) {
+      const bounds = region.getBoundingClientRect();
+      const viewport = region.closest('.content-area').getBoundingClientRect();
+      const top = Math.max(0, viewport.top - bounds.top);
+      const bottom = Math.min(bounds.height, viewport.bottom - bounds.top);
+      const visible = Math.max(1, bottom - top);
+      const stretch = 0.03 * (1 - Math.exp(-Math.abs(distance) / Math.max(96, visible * 0.45)));
+      region.style.setProperty('--list-anchor', (distance > 0 ? top : bottom) + 'px');
+      region.style.setProperty('--list-stretch', String(1 + stretch));
+    } else {
+      region.style.removeProperty('--list-stretch');
     }
+  }
+
+  bindDetailListBounce(content) {
+    let region;
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    let lastY = null;
+    let startX = 0;
+    let pull = 0;
+    let releaseTimer;
+    const release = () => {
+      clearTimeout(releaseTimer);
+      pull = 0;
+      lastY = null;
+      this.setDetailPull(region, 0);
+      region = null;
+    };
+    const move = delta => {
+      const top = content.scrollTop <= 1;
+      const bottom = content.scrollTop + content.clientHeight >= content.scrollHeight - 1;
+      if ((!top || delta <= 0) && (!bottom || delta >= 0) && !pull) return;
+      const next = pull + delta;
+      pull = next > 0 && top ? next : next < 0 && bottom ? next : 0;
+      this.setDetailPull(region, pull, content.clientHeight);
+    };
+    content.addEventListener(
+      'touchstart',
+      event => {
+        release();
+        if (event.touches.length !== 1 || reducedMotion.matches) return;
+        region = this.detailPullRegion(content, event.target, event.touches[0].clientY);
+        if (!region) return;
+        lastY = event.touches[0].clientY;
+        startX = event.touches[0].clientX;
+      },
+      { passive: true }
+    );
+    content.addEventListener(
+      'touchmove',
+      event => {
+        if (lastY === null || !region) return;
+        const touch = event.touches[0];
+        if (event.touches.length !== 1 || (Math.abs(touch.clientX - startX) > 48 && !pull)) return release();
+        move(touch.clientY - lastY);
+        lastY = touch.clientY;
+      },
+      { passive: true }
+    );
+    for (const type of ['touchend', 'touchcancel']) content.addEventListener(type, release, { passive: true });
+    content.addEventListener(
+      'wheel',
+      event => {
+        if (event.ctrlKey || reducedMotion.matches || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+        const targetRegion = this.detailPullRegion(content, event.target, event.clientY);
+        if (region !== targetRegion) release();
+        region = targetRegion;
+        if (!region) return;
+        move(-event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? content.clientHeight : 1));
+        clearTimeout(releaseTimer);
+        releaseTimer = setTimeout(release, 80);
+      },
+      { passive: true }
+    );
   }
 
   bindCollectionDetailScroll() {
     const content = document.getElementById('content-area');
     if (!content) return;
+    this.bindDetailListBounce(content);
     let frame = 0;
     const requestUpdate = () => {
       if (!this._collectionDetail || frame) return;
@@ -3613,37 +3231,38 @@ class App {
       if (search) {
         const height = search.offsetHeight;
         const top = content.scrollTop;
-        // Only settle the search reveal interval. The cover collapse remains freely scrollable.
         if (top <= 0 || top >= height || search.contains(document.activeElement)) return;
         const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         content.scrollTo({ top: top < height / 2 ? 0 : height, behavior: reducedMotion ? 'instant' : 'smooth' });
         return;
       }
-      // Leave the artist page wherever a gesture toward the tracks ends.
       if (!this._collectionDetail?.isArtist || !movingTowardTop || content.scrollTop <= 0 || content.scrollTop > 56) return;
       const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       content.scrollTo({ top: 0, behavior: reducedMotion ? 'instant' : 'smooth' });
     };
-    content.addEventListener('scroll', () => {
-      const top = content.scrollTop;
-      if (this._collectionDetail && top !== this._collectionDetail.restoredScrollTop) {
-        this._collectionDetail.restoredScrollTop = undefined;
-      }
-      if (top !== previousTop) movingTowardTop = top < previousTop;
-      previousTop = top;
-      requestUpdate();
-      if (!supportsScrollEnd) {
-        clearTimeout(scrollEndTimer);
-        if (this._collectionDetail) scrollEndTimer = setTimeout(settleDetailScroll, 160);
-      }
-    }, { passive: true });
+    content.addEventListener(
+      'scroll',
+      () => {
+        const top = content.scrollTop;
+        if (this._collectionDetail && top !== this._collectionDetail.restoredScrollTop) {
+          this._collectionDetail.restoredScrollTop = undefined;
+        }
+        if (top !== previousTop) movingTowardTop = top < previousTop;
+        previousTop = top;
+        requestUpdate();
+        if (!supportsScrollEnd) {
+          clearTimeout(scrollEndTimer);
+          if (this._collectionDetail) scrollEndTimer = setTimeout(settleDetailScroll, 160);
+        }
+      },
+      { passive: true }
+    );
     if (supportsScrollEnd) content.addEventListener('scrollend', settleDetailScroll);
     window.addEventListener('resize', requestUpdate, { passive: true });
     if (typeof ResizeObserver === 'function') new ResizeObserver(requestUpdate).observe(content);
     document.fonts?.ready.then(requestUpdate);
   }
 
-  // Android reports positions as fractions of the WebView width, including the Y axis.
   beginSplitScroll(id, x, y) {
     this._splitScroll = null;
     const unit = window.visualViewport?.width || window.innerWidth;
@@ -3656,7 +3275,21 @@ class App {
       if (!horizontal && /^(auto|scroll)$/.test(style.overflowX) && el.scrollWidth > el.clientWidth) horizontal = el;
       if (!vertical && /^(auto|scroll)$/.test(style.overflowY) && el.scrollHeight > el.clientHeight) vertical = el;
     }
-    this._splitScroll = { id, unit, horizontal, vertical, left: horizontal?.scrollLeft, top: vertical?.scrollTop };
+    const content = document.getElementById('content-area');
+    const region =
+      content && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? this.detailPullRegion(content, target, y * unit)
+        : null;
+    if (!vertical && region) vertical = content;
+    this._splitScroll = {
+      id,
+      unit,
+      horizontal,
+      vertical,
+      region: vertical === content ? region : null,
+      left: horizontal?.scrollLeft,
+      top: vertical?.scrollTop
+    };
     return (horizontal ? 1 : 0) | (vertical ? 2 : 0);
   }
 
@@ -3669,13 +3302,19 @@ class App {
     const prop = horizontal ? 'left' : 'top';
     const end = drag[prop] + distance * drag.unit;
     el.scrollTo({ [prop]: end, behavior: 'instant' });
+    if (!horizontal && drag.region) {
+      const maximum = Math.max(0, el.scrollHeight - el.clientHeight);
+      this.setDetailPull(drag.region, Math.min(maximum, Math.max(0, end)) - end, el.clientHeight);
+    }
     if (fling && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       el.scrollTo({ [prop]: end + fling * drag.unit, behavior: 'smooth' });
     }
   }
 
   endSplitScroll(id) {
-    if (this._splitScroll?.id === id) this._splitScroll = null;
+    if (this._splitScroll?.id !== id) return;
+    this.setDetailPull(this._splitScroll.region, 0);
+    this._splitScroll = null;
   }
 
   setupMarqueeObserver() {
@@ -3683,8 +3322,11 @@ class App {
     const root = document.getElementById('app') || document.body;
     let timer = 0;
     this._marqueeObserver = new MutationObserver(mutations => {
-      if (document.visibilityState === 'hidden' || mutations.every(({ target }) =>
-        target.id === 'time-current' || target.id === 'time-duration')) return;
+      if (
+        document.visibilityState === 'hidden' ||
+        mutations.every(({ target }) => target.id === 'time-current' || target.id === 'time-duration')
+      )
+        return;
       clearTimeout(timer);
       timer = setTimeout(() => this.safeApplyMarquee(), 40);
     });
@@ -3695,6 +3337,8 @@ class App {
     const full = document.getElementById('full-player');
     if (!full || full.classList.contains('active')) return;
 
+    this.updateTrackSaveButtons();
+    this.restoreDock = false;
     full.scrollTop = 0;
     full.classList.remove('closing', 'is-dismissing', 'is-dragging');
     full.style.transition = 'none';
@@ -3702,13 +3346,19 @@ class App {
     full.style.opacity = '1';
     void full.offsetHeight;
     full.classList.add('active', 'is-opening');
-    this.setPlayerExpanded(false);
+    this.setPlayerExpanded(!window.matchMedia(SPLIT_PLAYER_QUERY).matches);
     full.style.transform = '';
     full.style.transition = '';
 
-    window.setTimeout(() => {
-      full.classList.remove('is-opening');
-    }, 360);
+    const entry = full
+      .getAnimations()
+      .find(animation => ['auraFullPlayerSlideUp', 'open-docked-player'].includes(animation.animationName));
+    if (entry)
+      entry.finished.then(
+        () => full.classList.remove('is-opening'),
+        () => {}
+      );
+    else full.classList.remove('is-opening');
 
     this.sendNativeMessage('overlay', { open: true, type: 'full-player' });
     this.safeApplyMarquee();
@@ -3716,9 +3366,10 @@ class App {
 
   setPlayerExpanded(expanded) {
     const full = document.getElementById('full-player');
+    this.resetPlayerGesture?.();
+    this.dockMotion?.reset();
     full.classList.toggle('player-expanded', expanded);
-    const modalPlayer = full.classList.contains('active')
-      && (expanded || !window.matchMedia(SPLIT_PLAYER_QUERY).matches);
+    const modalPlayer = full.classList.contains('active') && (expanded || !window.matchMedia(SPLIT_PLAYER_QUERY).matches);
     document.getElementById('app').inert = modalPlayer;
     document.querySelector('.bottom-nav').inert = modalPlayer;
     document.getElementById('mini-player').inert = full.classList.contains('active');
@@ -3730,12 +3381,16 @@ class App {
   }
 
   closeFullPlayer() {
+    this.restoreDock = false;
     const full = document.getElementById('full-player');
     if (!full || !full.classList.contains('active') || full.classList.contains('is-dismissing')) return;
 
-    const { transform, opacity, clipPath } = getComputedStyle(full);
-    // A close tap can interrupt the dock's opening animation or a downward swipe.
-    full.style.clipPath = clipPath;
+    const style = getComputedStyle(full);
+    const { transform, opacity, clipPath } = style;
+    const duration = parseFloat(style.getPropertyValue('--player-motion-duration'));
+    const easing = style.getPropertyValue('--player-motion-easing').trim();
+    const docked = this.dockMotion?.enabled;
+    if (!docked) full.style.clipPath = clipPath;
     full.classList.remove('is-opening', 'is-dragging');
     full.classList.add('is-dismissing');
     const finish = () => {
@@ -3748,15 +3403,22 @@ class App {
       this.sendNativeMessage('overlay', { open: false, type: 'full-player' });
       this.safeApplyMarquee();
     };
+    if (docked) {
+      this.dockMotion.settle(true, duration, finish);
+      return;
+    }
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       finish();
       return;
     }
 
-    const animation = full.animate([
-      { transform, opacity },
-      { transform: 'translateY(calc(100% + var(--safe-bottom)))', opacity: 0 }
-    ], { duration: 280, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'both' });
+    const animation = full.animate(
+      [
+        { transform, opacity },
+        { transform: 'translateY(100%)', opacity }
+      ],
+      { duration, easing, fill: 'both' }
+    );
     const complete = () => {
       finish();
       animation.cancel();
@@ -3787,13 +3449,25 @@ class App {
         if (isActive && !this.overlayStack.includes(id)) {
           el.querySelector(':scope > .bottom-sheet')?.classList.add('is-opening');
           el.scrollTop = 0;
-          el.querySelectorAll('.bottom-sheet, .sheet-menu-list, .create-sheet-options, .modal-dialog, .modal-body-scroll, .queue-list')
-            .forEach(scrollable => { scrollable.scrollTop = 0; });
+          el.querySelectorAll(
+            '.bottom-sheet, .sheet-menu-list, .create-sheet-options, .modal-dialog, .modal-body-scroll, .queue-list'
+          ).forEach(scrollable => {
+            scrollable.scrollTop = 0;
+          });
         }
         const index = this.overlayStack.indexOf(id);
         if (isActive && index === -1) this.overlayStack.push(id);
         if (!isActive && index !== -1) this.overlayStack.splice(index, 1);
-        if (!isActive) el.querySelector(':scope > .bottom-sheet')?.classList.remove('is-opening');
+        if (!isActive) {
+          const sheet = el.querySelector(':scope > .bottom-sheet, :scope > .modal-dialog');
+          if (id === 'playlist-picker-overlay') {
+            el.onclick = null;
+            document.getElementById('picker-playlists').replaceChildren();
+          }
+          sheet?.classList.remove('is-opening', 'is-expanded');
+          sheet?.style.removeProperty('--sheet-height');
+          if (sheet?.classList.contains('modal-dialog')) sheet.style.transform = '';
+        }
       }
       notifyOverlayState();
     });
@@ -3801,10 +3475,28 @@ class App {
       overlayObserver.observe(el, { attributes: true, attributeFilter: ['class'] });
     });
 
-    document.querySelectorAll('.bottom-sheet-overlay').forEach(overlay => {
-      const sheet = overlay.querySelector('.bottom-sheet');
+    document.querySelectorAll('.bottom-sheet-overlay, .collection-cover-menu-layer, #modal-overlay').forEach(overlay => {
+      const sheet = overlay.querySelector('.bottom-sheet, .collection-cover-menu, .modal-dialog');
       if (!sheet) return;
+      const coverMenu = sheet.classList.contains('collection-cover-menu');
+      const formDialog = sheet.classList.contains('modal-dialog');
+      const canDrag = () => !formDialog || (matchMedia('(max-width: 420px)').matches && !this.musicImportInProgress);
+      const fullHeightList = overlay.id === 'playlist-picker-overlay';
+      const scrollers = '.sheet-menu-list, .queue-list, .create-sheet-options, #modal-body, .modal-body-scroll';
+      const scrollBody = target =>
+        target.closest(scrollers) ||
+        Array.from(sheet.querySelectorAll(scrollers)).find(el => el.scrollHeight > el.clientHeight + 1) ||
+        sheet;
       const createButton = overlay.id === 'create-sheet-overlay' ? document.getElementById('btn-nav-create') : null;
+      if (createButton) {
+        const alignWithButton = () => {
+          const bounds = createButton.getBoundingClientRect();
+          sheet.style.setProperty('--create-anchor', bounds.left + bounds.width / 2 + 'px');
+        };
+        const observer = new ResizeObserver(alignWithButton);
+        observer.observe(createButton.closest('nav'));
+        observer.observe(overlay);
+      }
       sheet.addEventListener('animationend', event => {
         if (event.target === sheet && event.animationName === 'auraSheetSlideUp') {
           sheet.classList.remove('is-opening');
@@ -3816,12 +3508,74 @@ class App {
       let touchId = null;
       let suppressClick = false;
 
+      const overflow = el => Math.max(0, el.scrollHeight - el.clientHeight);
+      const expandedHeight = base => {
+        const bounds = overlay.getBoundingClientRect();
+        const available =
+          bounds.height -
+          (parseFloat(getComputedStyle(sheet).marginBottom) || 0) -
+          (parseFloat(getComputedStyle(overlay).paddingTop) || 0) -
+          16;
+        const hidden = Math.max(overflow(sheet), ...Array.from(sheet.querySelectorAll(scrollers), overflow));
+        return Math.max(base, Math.min(sheet.offsetHeight + hidden, available));
+      };
+      sheet.addEventListener(
+        'wheel',
+        event => {
+          if (
+            createButton ||
+            !canDrag() ||
+            event.ctrlKey ||
+            !event.deltaY ||
+            Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+            sheet.classList.contains('is-dismissing')
+          )
+            return;
+          if (sheet.classList.contains('is-expanded')) {
+            const scroller = scrollBody(event.target);
+            const travel = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? sheet.offsetHeight : 1);
+            if (travel < 0 && -travel > scroller.scrollTop) {
+              scroller.scrollTop = 0;
+              sheet.classList.remove('is-expanded');
+              sheet.style.removeProperty('--sheet-height');
+              event.preventDefault();
+            }
+            return;
+          }
+          if (event.deltaY < 0) return;
+          const base = sheet.offsetHeight;
+          const limit = expandedHeight(base);
+          if (limit <= base + 1) return;
+          sheet.dataset.restHeight = String(base);
+          sheet.style.setProperty('--sheet-height', limit + 'px');
+          sheet.classList.add('is-expanded');
+          const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? base : 1);
+          scrollBody(event.target).scrollTop += Math.max(0, delta - (limit - base));
+          event.preventDefault();
+        },
+        { passive: false }
+      );
+
       const start = (target, point) => {
         suppressClick = false;
-        if (!overlay.classList.contains('active') || sheet.classList.contains('is-dismissing')) return;
+        if (
+          !canDrag() ||
+          !overlay.classList.contains(coverMenu ? 'is-visible' : 'active') ||
+          sheet.classList.contains('is-dismissing')
+        )
+          return;
         if (target.closest('input, textarea, select, [draggable="true"], .drag-handle')) return;
-        const scroller = target.closest('.sheet-menu-list, .queue-list, .create-sheet-options') || sheet;
-        gesture = { x: point.clientX, y: point.clientY, scroller, distance: 0, dragging: false };
+        const scroller = fullHeightList ? target.closest(scrollers) || sheet : scrollBody(target);
+        gesture = {
+          x: point.clientX,
+          y: point.clientY,
+          scroller,
+          distance: 0,
+          dragging: false,
+          lastY: point.clientY,
+          lastTime: performance.now(),
+          velocity: 0
+        };
       };
 
       const move = (point, event) => {
@@ -3831,13 +3585,31 @@ class App {
         if (!gesture.dragging) {
           if (Math.max(dx, Math.abs(dy)) < 5) return;
           const scroller = gesture.scroller;
-          const canDismiss = dy > 0 ? scroller.scrollTop <= 1 :
-            createButton && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
-          if (Math.abs(dy) <= dx || !canDismiss) {
+          const expanded = sheet.classList.contains('is-expanded');
+          const insideQueue = scroller.id === 'queue-list-container';
+          let canScroll = (expanded || fullHeightList) && (dy < 0 || ((insideQueue || fullHeightList) && scroller.scrollTop > 1));
+          if (createButton) {
+            canScroll = dy < 0 ? scroller.scrollTop < overflow(scroller) - 1 : scroller.scrollTop > 1;
+          }
+          const nativeScroll = canScroll && event.type === 'touchmove' && scroller.contains(event.target);
+          if (Math.abs(dy) <= dx || nativeScroll) {
             gesture = null;
             return;
           }
           gesture.dragging = true;
+          gesture.resizing = !createButton && (dy < 0 || expanded || scroller.scrollTop > 0);
+          if (gesture.resizing) {
+            gesture.height = sheet.offsetHeight;
+            gesture.base = expanded ? Number(sheet.dataset.restHeight) : gesture.height;
+            sheet.dataset.restHeight = String(gesture.base);
+            gesture.limit = expandedHeight(gesture.base);
+            if (dy < 0 && gesture.limit <= gesture.height + 1 && !overflow(scroller)) {
+              gesture = null;
+              return;
+            }
+            gesture.scrollStart = scroller.scrollTop;
+            gesture.lastHeight = gesture.height;
+          }
           suppressClick = true;
           const { transform, opacity } = getComputedStyle(sheet);
           gesture.position = new DOMMatrix(transform === 'none' ? undefined : transform);
@@ -3850,8 +3622,29 @@ class App {
           sheet.classList.remove('is-opening');
           sheet.classList.add('is-dragging');
           if (pointerId !== null) {
-            try { sheet.setPointerCapture(pointerId); } catch (_) {}
+            try {
+              sheet.setPointerCapture(pointerId);
+            } catch (_) {}
           }
+        }
+        if (gesture.resizing) {
+          const resizeDistance = dy > 0 ? Math.max(0, dy - gesture.scrollStart) : dy;
+          gesture.distance = resizeDistance;
+          const now = performance.now();
+          gesture.velocity = (point.clientY - gesture.lastY) / Math.max(1, now - gesture.lastTime);
+          gesture.lastY = point.clientY;
+          gesture.lastTime = now;
+          const height = Math.min(gesture.limit, Math.max(gesture.base, gesture.height - resizeDistance));
+          if (height !== gesture.lastHeight) {
+            sheet.style.setProperty('--sheet-height', height + 'px');
+            gesture.lastHeight = height;
+          }
+          const offset =
+            dy > 0 ? Math.max(0, gesture.scrollStart - dy) : gesture.scrollStart + Math.max(0, gesture.height - dy - height);
+          if (offset || gesture.lastScroll) gesture.scroller.scrollTop = offset;
+          gesture.lastScroll = offset;
+          if (event.cancelable) event.preventDefault();
+          return;
         }
         gesture.distance = createButton ? dy : Math.max(0, dy);
         gesture.position.m42 = gesture.startOffset + gesture.distance;
@@ -3859,7 +3652,7 @@ class App {
         const progress = Math.max(0, 1 - Math.abs(gesture.distance) / (gesture.fadeDistance || 260));
         overlay.style.setProperty('--sheet-backdrop-progress', String(progress));
         if (createButton) {
-          const opacity = String(Math.max(0, 1 - Math.abs(dy) / (gesture.fadeDistance * .75)));
+          const opacity = String(Math.max(0, 1 - Math.abs(dy) / (gesture.fadeDistance * 0.75)));
           sheet.style.opacity = opacity;
           createButton.style.setProperty('--create-circle-opacity', opacity);
           createButton.style.setProperty('--create-progress', String(progress));
@@ -3872,10 +3665,31 @@ class App {
         const ended = gesture;
         gesture = null;
         if (!ended?.dragging || sheet.classList.contains('is-dismissing')) return;
+        const releaseHeight = sheet.offsetHeight;
         sheet.classList.remove('is-dragging');
-        const threshold = Math.max(36, Math.min(96, sheet.clientHeight * .2));
+        if (ended.resizing) {
+          let expand = sheet.classList.contains('is-expanded');
+          if (!cancelled && Math.abs(ended.distance) >= 8) {
+            const fling = performance.now() - ended.lastTime < 120 && Math.abs(ended.velocity) >= 0.4;
+            expand = fling ? ended.velocity < 0 : releaseHeight >= (ended.base + ended.limit) / 2;
+          }
+          sheet.classList.toggle('is-expanded', expand);
+          if (expand) sheet.style.setProperty('--sheet-height', ended.limit + 'px');
+          else {
+            ended.scroller.scrollTop = 0;
+            sheet.style.removeProperty('--sheet-height');
+          }
+          sheet.style.transform = '';
+          sheet.style.opacity = '';
+          return;
+        }
+        const threshold = Math.max(36, Math.min(96, sheet.clientHeight * 0.2));
         if (!cancelled && Math.abs(ended.distance) >= threshold) {
-          this.closeOverlayWithAnimation(overlay.id, ended.distance < 0 ? 'up' : 'down');
+          if (formDialog) {
+            sheet.style.transform = '';
+            document.getElementById('btn-modal-cancel').click();
+          } else if (coverMenu) overlay.querySelector('[data-cover-action="dismiss"]').click();
+          else this.closeOverlayWithAnimation(overlay.id, ended.distance < 0 ? 'up' : 'down');
         } else {
           if (createButton) {
             createButton.classList.remove('is-dragging');
@@ -3908,134 +3722,58 @@ class App {
         if (!gesture?.dragging) finishPointer(event);
       });
 
-      sheet.addEventListener('touchstart', event => {
-        if (event.touches.length !== 1) {
-          touchId = null;
-          finish(true);
-          return;
-        }
-        const touch = event.touches[0];
-        start(event.target, touch);
-        if (gesture) touchId = touch.identifier;
-      }, { passive: true });
-      sheet.addEventListener('touchmove', event => {
-        const touch = event.touches[0];
-        if (event.touches.length === 1 && touch.identifier === touchId) move(touch, event);
-      }, { passive: false });
+      sheet.addEventListener(
+        'touchstart',
+        event => {
+          if (event.touches.length !== 1) {
+            touchId = null;
+            finish(true);
+            return;
+          }
+          const touch = event.touches[0];
+          start(event.target, touch);
+          if (gesture) touchId = touch.identifier;
+        },
+        { passive: true }
+      );
+      sheet.addEventListener(
+        'touchmove',
+        event => {
+          const touch = event.touches[0];
+          if (event.touches.length === 1 && touch.identifier === touchId) move(touch, event);
+        },
+        { passive: false }
+      );
       const finishTouch = event => {
-        if (!Array.from(event.changedTouches).some(touch => touch.identifier === touchId)) return;
+        const touch = Array.from(event.changedTouches).find(item => item.identifier === touchId);
+        if (!touch) return;
+        if (createButton && gesture && event.type === 'touchend' &&
+            (gesture.dragging || Math.abs(touch.clientY - gesture.y) >= TOUCH_DRAG_SLOP)) {
+          move(touch, event);
+        }
         touchId = null;
         finish(event.type === 'touchcancel');
       };
-      sheet.addEventListener('touchend', finishTouch, { passive: true });
+      sheet.addEventListener('touchend', finishTouch, { passive: !createButton });
       sheet.addEventListener('touchcancel', finishTouch, { passive: true });
-      sheet.addEventListener('click', event => {
-        if (!suppressClick || !event.detail) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }, true);
+      sheet.addEventListener(
+        'click',
+        event => {
+          if (!suppressClick || !event.detail) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        },
+        true
+      );
     });
-
-    const full = document.getElementById('full-player');
-    if (full) {
-      let startY = 0;
-      let dismissStartY = 0;
-      let pointerId = null;
-      let dragging = false;
-      let ending = false;
-      let touchStartedAtTop = false;
-      let touchActive = false;
-
-      const isInteractive = target => !!target.closest('input, button, select, textarea, a');
-      const isOpen = () => full.classList.contains('active') && !full.classList.contains('is-dismissing');
-      const applyDrag = (y, event) => {
-        const distance = Math.max(0, y - dismissStartY);
-        if (!dragging) {
-          if (distance < 8) return;
-          dragging = true;
-          full.classList.remove('is-opening');
-          full.classList.add('is-dragging');
-        }
-        full.style.transition = 'none';
-        full.style.transform = `translate3d(0, ${distance}px, 0)`;
-        full.style.opacity = String(Math.max(.35, 1 - distance / 420));
-        event?.preventDefault();
-      };
-      const finishDrag = distance => {
-        if (!dragging) return;
-        dragging = false;
-        full.classList.remove('is-dragging');
-        if (distance > 100 || distance / Math.max(1, full.clientHeight) > .18) {
-          ending = true;
-          this.closeFullPlayer();
-          window.setTimeout(() => {
-            ending = false;
-            notifyOverlayState();
-          }, 300);
-        } else {
-          full.style.transition = 'transform .28s cubic-bezier(.32,.72,0,1), opacity .24s ease';
-          full.style.transform = '';
-          full.style.opacity = '1';
-          window.setTimeout(() => { full.style.transition = ''; }, 290);
-        }
-      };
-
-      full.addEventListener('pointerdown', event => {
-        if (event.pointerType === 'touch' || ending || !isOpen() || isInteractive(event.target)) return;
-        startY = event.clientY;
-        dismissStartY = startY;
-        pointerId = event.pointerId;
-        try { full.setPointerCapture(pointerId); } catch (_) {}
-      }, { passive: false });
-      full.addEventListener('pointermove', event => {
-        if (event.pointerId !== pointerId || ending) return;
-        if (full.scrollTop > 0 && !event.target.closest('.full-player-header')) return;
-        applyDrag(event.clientY, event);
-      }, { passive: false });
-      const finishPointer = event => {
-        if (pointerId === null || event.pointerId !== pointerId) return;
-        const distance = Math.max(0, event.clientY - dismissStartY);
-        pointerId = null;
-        finishDrag(distance);
-      };
-      full.addEventListener('pointerup', finishPointer);
-      full.addEventListener('pointercancel', finishPointer);
-
-      full.addEventListener('touchstart', event => {
-        if (ending || !isOpen() || isInteractive(event.target) || event.touches.length !== 1) {
-          touchActive = false;
-          return;
-        }
-        touchActive = true;
-        startY = event.touches[0].clientY;
-        dismissStartY = startY;
-        touchStartedAtTop = full.scrollTop <= 0;
-      }, { passive: true });
-      full.addEventListener('touchmove', event => {
-        if (!touchActive || event.touches.length !== 1 || ending) return;
-        const y = event.touches[0].clientY;
-        if (!touchStartedAtTop || full.scrollTop > 0 || y <= dismissStartY) return;
-        applyDrag(y, event);
-      }, { passive: false });
-      const finishTouch = event => {
-        if (!touchActive) return;
-        const y = event.changedTouches?.[0]?.clientY ?? dismissStartY;
-        const distance = Math.max(0, y - dismissStartY);
-        touchActive = false;
-        touchStartedAtTop = false;
-        finishDrag(distance);
-      };
-      full.addEventListener('touchend', finishTouch, { passive: true });
-      full.addEventListener('touchcancel', finishTouch, { passive: true });
-    }
   }
 
   getDetailId(view) {
     return {
       'playlist-detail': this.state.activePlaylistId,
       'album-detail': this.state.albumDetailId,
-      'artist-detail': this.state.artistDetailId,
-      'folder-detail': this.state.folderDetailId
+      'artist-detail': this.state.artistDetailId
+
     }[view];
   }
 
@@ -4046,9 +3784,12 @@ class App {
       view,
       detailId: this.getDetailId(view),
       scrollTop: document.getElementById('content-area').scrollTop,
-      scrollLeft: Array.from(active?.querySelectorAll('.horizontal-scroll, .playlist-detail-tools') || [], rail => rail.scrollLeft),
+      scrollLeft: Array.from(
+        active?.querySelectorAll('.horizontal-scroll, .playlist-detail-tools') || [],
+        rail => rail.scrollLeft
+      ),
       playlistSearch: view === 'playlist-detail' ? document.getElementById('playlist-search-input').value : '',
-      sortMode: view === 'playlist-detail' ? this.state.playlistSortMode : this.state.artistSortMode
+      sortMode: this.state[view.replace('-detail', '') + 'SortMode']
     };
   }
 
@@ -4085,14 +3826,17 @@ class App {
 
   returnToView(entry) {
     const playlistSearch = document.getElementById('playlist-search-input');
-    const playlistChanged = entry.view === 'playlist-detail'
-      && (entry.playlistSearch !== playlistSearch.value || entry.sortMode !== this.state.playlistSortMode);
-    const artistChanged = entry.view === 'artist-detail' && entry.sortMode !== this.state.artistSortMode;
-    if (entry.detailId !== this.getDetailId(entry.view) || playlistChanged || artistChanged) {
+    const playlistChanged =
+      entry.view === 'playlist-detail' &&
+      (entry.playlistSearch !== playlistSearch.value || entry.sortMode !== this.state.playlistSortMode);
+    const orderChanged =
+      (entry.view === 'artist-detail' && entry.sortMode !== this.state.artistSortMode) ||
+      (entry.view === 'album-detail' && entry.sortMode !== this.state.albumSortMode);
+    if (entry.detailId !== this.getDetailId(entry.view) || playlistChanged || orderChanged) {
       const options = { rememberBack: false, restore: entry };
       if (entry.view === 'album-detail' && this.openAlbumDetail(entry.detailId, options)) return;
       if (entry.view === 'artist-detail') return this.openArtistDetail(entry.detailId, options);
-      if (entry.view === 'folder-detail') return this.openFolderDetail(entry.detailId, options);
+
       if (entry.view === 'playlist-detail') {
         const playlist = this.getPlaylist(entry.detailId);
         if (playlist) return this.openPlaylistDetail(playlist, options);
@@ -4110,27 +3854,62 @@ class App {
   }
 
   handleBackNavigation() {
+    const progress = document.getElementById('aura-import-progress');
+    if (progress) {
+      const close = progress.querySelector('#aura-import-close');
+      if (!close.hidden) close.click();
+      return true;
+    }
+    const alert = document.getElementById('aura-native-dialog-overlay');
+    if (alert?._dismiss) {
+      alert._dismiss();
+      return true;
+    }
+    if (this.dismissConfirmation) {
+      this.dismissConfirmation();
+      return true;
+    }
+    if (this.closeNameDialog) {
+      this.closeNameDialog();
+      return true;
+    }
+    if (this.closeCollectionWorkspace) {
+      this.closeCollectionWorkspace();
+      return true;
+    }
+    if (this._backFromCoverEditor) {
+      this._backFromCoverEditor();
+      return true;
+    }
+    if (this.closeCollectionDetails) {
+      this.closeCollectionDetails();
+      return true;
+    }
     const modal = document.getElementById('modal-overlay');
     if (modal?.classList.contains('active')) {
-      if (this.musicImportInProgress) return true;
-      modal.classList.remove('active');
-      this.sendNativeMessage('overlay', { open: false, type: 'modal' });
+      this.closeMusicImport();
       return true;
     }
 
-    this.overlayStack = this.overlayStack.filter(id =>
-      document.getElementById(id)?.classList.contains('active')
-    );
+    this.overlayStack = this.overlayStack.filter(id => document.getElementById(id)?.classList.contains('active'));
 
-    const docked = window.matchMedia(SPLIT_PLAYER_QUERY).matches
-      && !document.getElementById('full-player').classList.contains('player-expanded');
-    const lastOverlayId = this.overlayStack.slice().reverse().find(id => id !== 'full-player' || !docked);
+    const docked =
+      window.matchMedia(SPLIT_PLAYER_QUERY).matches &&
+      !document.getElementById('full-player').classList.contains('player-expanded');
+    const lastOverlayId = this.overlayStack
+      .slice()
+      .reverse()
+      .find(id => id !== 'full-player' || !docked);
     if (this.state.activeView === 'settings' && !lastOverlayId) {
       this.backFromSettings();
       return true;
     }
     if (lastOverlayId) {
-      if (lastOverlayId === 'full-player' && document.getElementById('full-player').classList.contains('player-expanded')) {
+      if (
+        lastOverlayId === 'full-player' &&
+        window.matchMedia(SPLIT_PLAYER_QUERY).matches &&
+        document.getElementById('full-player').classList.contains('player-expanded')
+      ) {
         this.setPlayerExpanded(false);
         return true;
       }
@@ -4144,12 +3923,8 @@ class App {
       return true;
     }
 
-    if (this.state.selectionMode) {
-      this.toggleSelectionMode(false);
-      return true;
-    }
-
-    const detailViews = new Set(['playlist-detail','artist-detail','album-detail','folder-detail']);
+    if (this.browse?.back()) return true;
+    const detailViews = new Set(['playlist-detail', 'artist-detail', 'album-detail']);
     if (detailViews.has(this.state.activeView)) {
       this.navigateBackFromDetail();
       return true;
@@ -4160,7 +3935,7 @@ class App {
   closeOverlayWithAnimation(id, direction = 'down') {
     const overlay = document.getElementById(id);
     const sheet = overlay?.querySelector('.bottom-sheet');
-    if (!overlay?.classList.contains('active') || !sheet || sheet.classList.contains('is-dismissing')) return;
+    if (overlay?.inert || !overlay?.classList.contains('active') || !sheet || sheet.classList.contains('is-dismissing')) return;
 
     const isCreateMenu = id === 'create-sheet-overlay';
     const { transform, opacity } = getComputedStyle(sheet);
@@ -4176,9 +3951,8 @@ class App {
       window.clearTimeout(this._createMenuTimer);
       const createButton = document.getElementById('btn-nav-create');
       if (direction === 'up') {
-        // A plus looks the same after each quarter turn. Keep this angle for the next clockwise opening.
         const restAngle = parseFloat(createButton.style.getPropertyValue('--create-rest-angle')) || 0;
-        createButton.style.setProperty('--create-rest-angle', (restAngle + 90) + 'deg');
+        createButton.style.setProperty('--create-rest-angle', restAngle + 90 + 'deg');
       }
       createButton.classList.remove('is-dragging', 'is-open');
       createButton.style.removeProperty('--create-circle-opacity');
@@ -4190,34 +3964,35 @@ class App {
     }
     sheet.style.transition = '';
     sheet.style.removeProperty('--sheet-entry-transform');
-    sheet.style.transform = isCreateMenu && direction === 'up'
-      ? `translateY(${Math.min(-sheet.offsetHeight, position.m42)}px)`
-      : `translateY(max(${position.m42}px, calc(100% + var(--sheet-bottom-gap, 0px))))`;
+    sheet.style.transform =
+      isCreateMenu && direction === 'up'
+        ? `translateY(${Math.min(-sheet.offsetHeight, position.m42)}px)`
+        : `translateY(max(${position.m42}px, calc(100% + var(--sheet-bottom-gap, 0px))))`;
     overlay.style.setProperty('--sheet-backdrop-progress', '0');
 
-    const closeTimer = window.setTimeout(() => {
-      overlay.classList.remove('active');
-      sheet.classList.remove('is-dismissing');
-      overlay.style.removeProperty('--sheet-backdrop-progress');
-      sheet.style.transform = '';
-      sheet.style.opacity = '';
-      this.sendNativeMessage('overlay', { open: false, type: id });
-    }, isCreateMenu ? 220 : 290);
+    const closeTimer = window.setTimeout(
+      () => {
+        overlay.classList.remove('active');
+        sheet.classList.remove('is-dismissing');
+        overlay.style.removeProperty('--sheet-backdrop-progress');
+        sheet.style.transform = '';
+        sheet.style.opacity = '';
+        this.sendNativeMessage('overlay', { open: false, type: id });
+      },
+      isCreateMenu ? 220 : 290
+    );
     if (isCreateMenu) this._createMenuTimer = closeTimer;
   }
 
   renderAll() {
-    // switchView renders the other browse tab when it becomes visible.
+    this.updateTrackSaveButtons();
+    if (this.state.activeView === 'search') this.browse.search();
     if (this.state.activeView === 'home') this.renderHome();
     if (this.state.activeView === 'library') {
       this.renderLibrary(document.getElementById('library-search-input').value);
     }
-    this.updateSelectionBar();
 
-    setTimeout(
-      () => this.safeApplyMarquee(),
-      50
-    );
+    setTimeout(() => this.safeApplyMarquee(), 50);
   }
 
   updateHomeNowPlayingIndicators() {
@@ -4230,9 +4005,10 @@ class App {
     }
 
     document.querySelectorAll('#home-quick-grid .quick-card').forEach(card => {
-      const matchesContext = Boolean(this.state.currentTrackId && contextId)
-        && card.dataset.homeContextType === contextType
-        && card.dataset.homeContextId === contextId;
+      const matchesContext =
+        Boolean(this.state.currentTrackId && contextId) &&
+        card.dataset.homeContextType === contextType &&
+        card.dataset.homeContextId === contextId;
       card.classList.toggle('is-context-active', matchesContext);
       card.classList.toggle('is-now-playing', matchesContext && this.state.isPlaying);
       if (matchesContext) card.setAttribute('aria-current', 'true');
@@ -4242,61 +4018,138 @@ class App {
 
   getCollectionSubtitle(type, item) {
     if (type === 'album') return item.artist || '알 수 없는 아티스트';
-    if (type === 'artist') return `아티스트 · ${item.tracks.length}곡`;
+    if (type === 'artist') return `아티스트 · ${item.trackCount}곡`;
     return `플레이리스트 · ${this.getTracksForPlaylist(item).length}곡`;
   }
 
+  readCollectionPreference(key, value) {
+    if (key === 'libraryProfile' && typeof value === 'string' && value.trim()) {
+      this.libraryPreferences.name = value.trim();
+      this.browse?.profile();
+    }
+    if (key === 'libraryMembers' && Array.isArray(value)) {
+      this.libraryPreferences.members = new Set(value.filter(id => typeof id === 'string' && /^(album|artist):./.test(id)));
+    }
+    if (key === 'libraryPins' && Array.isArray(value)) {
+      this.libraryPreferences.pins = value.filter(id => typeof id === 'string');
+    }
+    if (key.startsWith('artistDetails:') && typeof value?.name === 'string') {
+      this.artistDetails.set(key.slice('artistDetails:'.length), {
+        name: value.name,
+        description: typeof value.description === 'string' ? value.description : ''
+      });
+    }
+    if (
+      key.startsWith('shortcut:') &&
+      Number.isFinite(value?.last) &&
+      Number.isFinite(value?.weight) &&
+      Number.isFinite(value?.first)
+    ) {
+      this.shortcutHistory.set(key.slice('shortcut:'.length), value);
+    }
+  }
+
+  recordShortcutPlay(context, track) {
+    let key;
+    if (context?.type === 'artist' && context.id) key = context.id;
+    else if (['playlist', 'album'].includes(context?.type) && context.id) key = context.type + ':' + context.id;
+    else {
+      const album = this.albumIdForTrack(track, context);
+      if (album) key = 'album:' + album;
+      else if (track.artist) key = 'artist:' + track.artist;
+    }
+    if (!key) return;
+    const now = track.lastPlayedAt || Date.now();
+    const previous = this.shortcutHistory.get(key);
+    const weight = previous ? previous.weight * this.shortcutDecay(now - previous.last) : 0;
+    const entry = { first: previous?.first ?? now, last: now, weight: 1 + weight };
+    this.shortcutHistory.set(key, entry);
+    void this.storage.saveStateKey('shortcut:' + key, entry).catch(error => console.warn('홈 재생 기록 저장 실패', error));
+  }
+
+  shortcutDecay(age) {
+    return Math.pow(0.5, Math.max(0, age) / (14 * 86400000));
+  }
+
   renderHome() {
+    // switchView renders the latest history when the home tab becomes visible.
+    if (this.state.activeView !== 'home') return;
     const quickGrid = document.getElementById('home-quick-grid');
     if (!quickGrid) return;
 
     const artistCovers = this.getStoredLocalObject('auraArtistCovers');
     const artistMap = new Map();
-    this.state.tracks.forEach(track => {
-      const name = (track.artist || 'Unknown Artist').trim() || 'Unknown Artist';
-      if (!artistMap.has(name)) artistMap.set(name, []);
-      artistMap.get(name).push(track);
-    });
+    for (const track of this.state.tracks) {
+      const name = track.artist?.trim() || 'Unknown Artist';
+      let artist = artistMap.get(name);
+      if (!artist) {
+        artist = { name, trackCount: 0, lastPlayedAt: 0, playCount: 0, coverData: artistCovers[name] || '' };
+        artistMap.set(name, artist);
+      }
+      artist.trackCount++;
+      artist.lastPlayedAt = Math.max(artist.lastPlayedAt, track.lastPlayedAt || 0);
+      artist.playCount += track.playCount || 0;
+      if (!artist.coverData && track.artworkData) artist.coverData = track.artworkData;
+    }
+    const artistItems = [...artistMap.values()];
 
-    const artistItems = [...artistMap.entries()].map(([name, tracks]) => ({
-      name,
-      tracks,
-      lastPlayedAt: tracks.reduce((latest, track) => Math.max(latest, track.lastPlayedAt || 0), 0),
-      playCount: tracks.reduce((sum, track) => sum + (track.playCount || 0), 0)
-    }));
-
-    const albumItems = this.getAlbumGroups().map(album => ({
-      ...album,
-      lastPlayedAt: album.tracks.reduce((latest, track) => Math.max(latest, track.lastPlayedAt || 0), 0),
+    const albumItems = this.getAlbumGroups({ sortTracks: false }).map(album => ({
+      id: album.id,
+      name: album.name,
+      artist: album.artist,
+      coverData: album.coverData,
+      lastPlayedAt: album.lastPlayedAt,
       playCount: album.tracks.reduce((sum, track) => sum + (track.playCount || 0), 0)
     }));
 
     const recentPlaylists = this.state.playlists.filter(playlist => playlist.lastPlayedAt);
 
     const recentEntities = [
-      ...albumItems.filter(album => album.lastPlayedAt).map(item => ({ type: 'album', item, lastPlayedAt: item.lastPlayedAt, key: `album:${item.id}` })),
-      ...artistItems.filter(artist => artist.lastPlayedAt).map(item => ({ type: 'artist', item, lastPlayedAt: item.lastPlayedAt, key: `artist:${item.name}` })),
-      ...recentPlaylists.map(item => ({ type: 'playlist', item, lastPlayedAt: item.lastPlayedAt || 0, key: `playlist:${item.id}` }))
+      ...albumItems
+        .filter(album => album.lastPlayedAt)
+        .map(item => ({ type: 'album', item, lastPlayedAt: item.lastPlayedAt, key: `album:${item.id}` })),
+      ...artistItems
+        .filter(artist => artist.lastPlayedAt)
+        .map(item => ({ type: 'artist', item, lastPlayedAt: item.lastPlayedAt, key: `artist:${item.name}` })),
+      ...recentPlaylists.map(item => ({
+        type: 'playlist',
+        item,
+        lastPlayedAt: item.lastPlayedAt || 0,
+        key: `playlist:${item.id}`
+      }))
     ].sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
 
-    const quickItems = [];
-    const quickKeys = new Set();
-    for (const entry of recentEntities) {
-      if (quickKeys.has(entry.key)) continue;
-      quickKeys.add(entry.key);
-      quickItems.push(entry);
-      if (quickItems.length === 6) break;
-    }
+    const now = Date.now();
+    const candidates = [
+      ...albumItems.map(item => ({ type: 'album', item, key: 'album:' + item.id })),
+      ...artistItems.map(item => ({ type: 'artist', item, key: 'artist:' + item.name })),
+      ...this.state.playlists.map(item => ({ type: 'playlist', item, key: 'playlist:' + item.id }))
+    ];
+    let historyStart = Infinity;
+    for (const entry of this.shortcutHistory.values()) historyStart = Math.min(historyStart, entry.first);
+    const quickItems = candidates
+      .flatMap(entity => {
+        const history = this.shortcutHistory.get(entity.key);
+        const last = history?.last ?? entity.item.lastPlayedAt;
+        if (!last || (!history && last >= historyStart) || now - last > 90 * 86400000) return [];
+        const frequency = history?.weight ?? Math.min(entity.item.playCount || 1, 8);
+        return [{ ...entity, last, score: this.shortcutDecay(now - last) * (1 + Math.log1p(frequency)) }];
+      })
+      .sort((a, b) => b.score - a.score || b.last - a.last || a.key.localeCompare(b.key))
+      .slice(0, 8);
 
-    const createEntityCard = (entry, compact = false) => {
+    let playlistArtworkLookup;
+    const createEntityCard = (entry, section) => {
+      const compact = section === 'quick';
       const card = document.createElement('div');
-      card.className = compact ? `quick-card clickable${entry.type === 'artist' ? ' artist-home-quick-card' : ''}` : 'media-card home-recent-card clickable';
+      card.className = compact
+        ? `quick-card clickable${entry.type === 'artist' ? ' artist-home-quick-card' : ''}`
+        : 'media-card clickable';
+      if (section === 'recent') card.classList.add('home-recent-card');
       const item = entry.item;
-      if (compact && ['album', 'playlist', 'artist'].includes(entry.type)) {
+      if (compact) {
         card.dataset.homeContextType = entry.type;
-        card.dataset.homeContextId = entry.type === 'artist'
-          ? `artist:${item.name}`
-          : String(item.id ?? '').trim();
+        card.dataset.homeContextId = entry.type === 'artist' ? `artist:${item.name}` : String(item.id ?? '').trim();
       }
       let title = '';
       let art = '';
@@ -4304,8 +4157,8 @@ class App {
       let cover = '';
 
       if (entry.type === 'artist') {
-        title = item.name;
-        cover = artistCovers[item.name] || '';
+        title = this.artistDisplayName(item.name);
+        cover = item.coverData;
         fallback = 'person';
       } else if (entry.type === 'album') {
         title = item.name;
@@ -4313,13 +4166,14 @@ class App {
         fallback = 'album';
       } else {
         title = item.name || '';
-        cover = item.coverData || '';
-        fallback = 'queue_music';
       }
 
-      art = cover
-        ? `<img src="${cover}" alt="">`
-        : `<span class="material-symbols-rounded">${fallback}</span>`;
+      art =
+        entry.type === 'playlist'
+          ? this.playlistCoverMarkup(item, (playlistArtworkLookup ??= this.buildArtworkLookup()))
+          : cover
+            ? `<img loading="lazy" src="${escapeHtml(cover)}" alt="">`
+            : `<span class="material-symbols-rounded">${fallback}</span>`;
 
       if (compact) {
         const nowPlayingIndicator = ['album', 'playlist', 'artist'].includes(entry.type)
@@ -4331,14 +4185,16 @@ class App {
           ${nowPlayingIndicator}
         `;
       } else {
-        const secondary = this.getCollectionSubtitle(entry.type, item);
+        const subtitle = section === 'artists' ? '' : this.getCollectionSubtitle(entry.type, item);
         card.innerHTML = `
           <div class="media-card-art${entry.type === 'artist' ? ' artist-home-quick-art artist-artwork' : ''}">${art}</div>
           <div class="track-title-viewport home-media-title"><div class="title marquee-content">${escapeHtml(title)}</div></div>
-          <div class="track-artist-viewport home-media-title"><div class="subtitle marquee-content">${escapeHtml(secondary)}</div></div>
+          ${subtitle ? `<div class="track-artist-viewport home-media-title"><div class="subtitle marquee-content">${escapeHtml(subtitle)}</div></div>` : ''}
         `;
       }
 
+      const id = entry.type === 'artist' ? item.name : item.id;
+      this.bindLongPress(card, () => this.browse.more({ type: entry.type, id }));
       card.onclick = () => {
         if (entry.type === 'artist') this.openArtistDetail(item.name);
         else if (entry.type === 'album') this.openAlbumDetail(item.id);
@@ -4347,352 +4203,97 @@ class App {
       return card;
     };
 
-    quickGrid.replaceChildren(...quickItems.map(entry => createEntityCard(entry, true)));
+    const followedArtists = artistItems
+      .filter(item => this.libraryPreferences.members.has('artist:' + item.name))
+      .map(item => ({ type: 'artist', item }));
+    const topAlbums = albumItems
+      .filter(album => album.playCount > 0)
+      .sort((a, b) => b.playCount - a.playCount || b.lastPlayedAt - a.lastPlayedAt || a.name.localeCompare(b.name, 'ko'))
+      .slice(0, 10)
+      .map(item => ({ type: 'album', item }));
+
+    const renderSection = (id, entries, section) => {
+      const list = document.getElementById(id);
+      list.parentElement.hidden = !entries.length;
+      list.replaceChildren(...entries.map(entry => createEntityCard(entry, section)));
+    };
+    quickGrid.replaceChildren(...quickItems.map(entry => createEntityCard(entry, 'quick')));
     this.updateHomeNowPlayingIndicators();
-
-    const recent = document.getElementById('home-recently-played');
-    if (recent) {
-      if (recentEntities.length) recent.replaceChildren(...recentEntities.slice(0, 10).map(entry => createEntityCard(entry)));
-      else recent.innerHTML = '<p class="track-artist">최근 재생한 앨범, 아티스트 또는 플레이리스트가 없습니다.</p>';
-    }
-
-    const topContainer = document.getElementById('home-top-played');
-    if (topContainer) {
-      const topAlbums = [...albumItems]
-        .filter(album => album.playCount > 0)
-        .sort((a, b) => b.playCount - a.playCount || (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0) || a.name.localeCompare(b.name, 'ko'))
-        .slice(0, 10);
-      topContainer.innerHTML = '';
-      topAlbums.forEach(album => {
-        const card = document.createElement('div');
-        card.className = 'media-card clickable';
-        card.innerHTML = `
-          <div class="media-card-art">
-            ${album.coverData ? `<img src="${album.coverData}" alt="">` : '<span class="material-symbols-rounded">album</span>'}
-          </div>
-          <div class="track-title-viewport home-media-title"><div class="title marquee-content">${escapeHtml(album.name)}</div></div>
-          <div class="track-artist-viewport home-media-title"><div class="subtitle marquee-content">${escapeHtml(this.getCollectionSubtitle('album', album))}</div></div>
-        `;
-        card.onclick = () => this.openAlbumDetail(album.id);
-        topContainer.appendChild(card);
-      });
-      if (!topAlbums.length) topContainer.innerHTML = '<p class="track-artist">아직 재생한 앨범이 없습니다.</p>';
-    }
+    renderSection('home-recently-played', recentEntities.slice(0, 10), 'recent');
+    renderSection('home-followed-artists', followedArtists, 'artists');
+    renderSection('home-top-played', topAlbums, 'albums');
+    document.getElementById('home-empty').hidden = Boolean(
+      quickItems.length || recentEntities.length || followedArtists.length || topAlbums.length
+    );
   }
 
   renderLibrary(query = '') {
-    const container =
-      document.getElementById(
-        'library-list'
-      );
-
-    document
-      .getElementById(
-        'current-sort-label'
-      )
-      .textContent =
-      this.sortOptions[
-        this.state.activeSort
-      ] ||
-      '최근 추가순';
-
-    container.innerHTML = '';
-
-    if (
-      this.state.activeViewMode ===
-      'grid'
-    ) {
-      container.classList.add(
-        'grid-view'
-      );
-    } else {
-      container.classList.remove(
-        'grid-view'
-      );
-    }
-
-    const q =
-      query
-        .toLowerCase()
-        .trim();
-
-    const filter =
-      this.state.activeFilter;
-
-    let matchedPlaylistsCount = 0;
-    let matchedAlbumsCount = 0;
-    let filteredTracksCount = 0;
-
-    if (
-      filter === 'playlists' ||
-      filter === 'all'
-    ) {
-      let matchedPlaylists =
-        this.state.playlists.filter(
-          playlist =>
-            !q ||
-            (playlist.name || '')
-              .toLowerCase()
-              .includes(q)
-        );
-
-      matchedPlaylistsCount = matchedPlaylists.length;
-
-      const librarySort = this.state.librarySortMode || this.state.activeSort;
-      const playlistRecency = librarySort === 'recent_desc'
-        ? new Map(matchedPlaylists.map(playlist => {
-            const latestTrackTime = this.getTracksForPlaylist(playlist)
-              .reduce((latest, track) => Math.max(latest, track.lastPlayedAt || 0), 0);
-            return [playlist.id, Math.max(playlist.lastPlayedAt || 0, latestTrackTime)];
-          }))
-        : null;
-      matchedPlaylists.sort((a, b) => {
-        if (librarySort === 'title_asc') {
-          return (a.name || '').localeCompare((b.name || ''), 'ko', { sensitivity: 'base' });
-        }
-        if (librarySort === 'recent_desc') {
-          const recentA = playlistRecency.get(a.id) || 0;
-          const recentB = playlistRecency.get(b.id) || 0;
-          return recentB - recentA || (b.createdAt || 0) - (a.createdAt || 0);
-        }
-        return (b.createdAt || 0) - (a.createdAt || 0);
-      });
-
-      matchedPlaylists.forEach(playlist => {
-        const row = this.createCollectionRow({
-          title: playlist.name,
-          contextType: 'playlist',
-          contextId: playlist.id,
-          coverData: playlist.coverData || '',
-          fallbackIcon: 'queue_music',
-          secondaryText: this.getCollectionSubtitle('playlist', playlist),
-          onOpen: () => this.openPlaylistDetail(playlist),
-          onLongPress: () => {
-            this.state.activePlaylistId = playlist.id;
-            this.openPlaylistMenu();
-          }
-        });
-        container.appendChild(row);
-      });
-    }
-
-    if (filter === 'albums' || (filter === 'all' && this.albumCollections.size)) {
-      const groups = this.getAlbumGroups();
-      const items = groups.filter(album => (filter === 'albums' || this.albumCollections.has(album.id))
-        && (!q || album.name.toLowerCase().includes(q) || album.artist.toLowerCase().includes(q)));
-      matchedAlbumsCount = items.length;
-      const librarySort = this.state.librarySortMode || this.state.activeSort;
-      items.sort((a, b) => {
-        if (librarySort === 'title_asc') return a.name.localeCompare(b.name, 'ko', { sensitivity: 'base' }) || a.artist.localeCompare(b.artist, 'ko', { sensitivity: 'base' });
-        if (librarySort === 'recent_desc') return b.lastPlayedAt - a.lastPlayedAt || a.name.localeCompare(b.name, 'ko', { sensitivity: 'base' });
-        return b.addedAt - a.addedAt || a.name.localeCompare(b.name, 'ko', { sensitivity: 'base' });
-      });
-      if (!items.length && filter === 'albums') {
-        container.innerHTML = `<div class="empty-state"><span class="material-symbols-rounded icon">${q ? 'search_off' : 'album'}</span><p>${q ? '검색 결과가 없습니다.' : '앨범이 없습니다.'}</p></div>`;
-      } else {
-        items.forEach(album => {
-          const row = this.createCollectionRow({
-            title: album.name,
-            contextType: 'album',
-            contextId: album.id,
-            coverData: album.coverData,
-            fallbackIcon: 'album',
-            artworkClass: 'album-list-art',
-            secondaryText: this.getCollectionSubtitle('album', album),
-            onOpen: () => this.openAlbumDetail(album.id),
-            onLongPress: () => this.openAlbumMenu(album.id)
-          });
-          container.appendChild(row);
-        });
-      }
-    }
-
-    if (
-      filter === 'tracks' ||
-      filter === 'all'
-    ) {
-      const artworkLookup = this.buildArtworkLookup();
-      let filtered =
-        q
-          ? this.state.tracks.filter(
-              track =>
-                (track.title || '')
-                  .toLowerCase()
-                  .includes(q)
-            )
-          : [...this.state.tracks];
-
-      const librarySort = this.state.librarySortMode || this.state.activeSort;
-      filtered.sort((a, b) => {
-        if (librarySort === 'title_asc') return a.title.localeCompare(b.title, 'ko', { sensitivity: 'base' });
-        if (librarySort === 'recent_desc') return (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0);
-        return (b.addedAt || 0) - (a.addedAt || 0);
-      });
-
-      filteredTracksCount = filtered.length;
-
-      filtered.forEach(
-        track =>
-          container.appendChild(
-            this.createTrackRow(
-              track,
-              filtered,
-              this.state.activeViewMode === 'grid',
-              { type: 'library', name: track.title },
-              artworkLookup
-            )
-          )
-      );
-    }
-
-    if (filter === 'tracks' || filter === 'playlists' || filter === 'all') {
-      const shouldShowEmpty =
-        filter === 'tracks'
-          ? filteredTracksCount === 0
-          : filter === 'playlists'
-            ? matchedPlaylistsCount === 0
-            : filteredTracksCount === 0 && matchedPlaylistsCount === 0 && matchedAlbumsCount === 0;
-
-      if (shouldShowEmpty) {
-        const message = q
-          ? '검색 결과가 없습니다.'
-          : filter === 'playlists'
-            ? '플레이리스트가 없습니다.'
-            : '보관함에 노래가 없습니다.';
-        container.innerHTML = `
-          <div class="empty-state library-empty-state">
-            <span class="material-symbols-rounded icon">${q ? 'search_off' : 'library_music'}</span>
-            <p>${message}</p>
-          </div>
-        `;
-      }
-    }
-
-    if (filter === 'artists') {
-      const groups = new Map();
-      const hiddenTracks = this.getStoredLocalObject('auraArtistHiddenTracks');
-      const artistCovers = this.getStoredLocalObject('auraArtistCovers');
-
-      this.state.tracks.forEach(track => {
-        const key = (track.artist || 'Unknown Artist').trim() || 'Unknown Artist';
-        if (!groups.has(key)) groups.set(key, []);
-        if (!(hiddenTracks[key] || []).includes(track.id)) groups.get(key).push(track);
-      });
-
-      let items = [...groups.entries()].map(([name, tracks]) => ({ name, tracks }));
-
-      if (q) {
-        items = items.filter(group =>
-          group.name.toLowerCase().includes(q)
-        );
-      }
-
-      const librarySort = this.state.librarySortMode || this.state.activeSort;
-      const latestTrackTime = tracks => tracks.reduce(
-        (latest, track) => Math.max(latest, track.lastPlayedAt || 0),
-        0
-      );
-      const latestAddedTime = tracks => tracks.reduce(
-        (latest, track) => Math.max(latest, track.addedAt || 0),
-        0
-      );
-      const artistSortValues = new Map(items.map(group => [group.name, {
-        recent: latestTrackTime(group.tracks),
-        added: latestAddedTime(group.tracks)
-      }]));
-      items.sort((a, b) => {
-        if (librarySort === 'title_asc') return a.name.localeCompare(b.name, 'ko', { sensitivity: 'base' });
-        const statsA = artistSortValues.get(a.name);
-        const statsB = artistSortValues.get(b.name);
-        const recentA = statsA.recent;
-        const recentB = statsB.recent;
-        if (librarySort === 'recent_desc') return recentB - recentA;
-        const addedA = statsA.added;
-        const addedB = statsB.added;
-        return addedB - addedA || a.name.localeCompare(b.name, 'ko', { sensitivity: 'base' });
-      });
-
-      if (!items.length) {
-        const message = q ? '검색 결과가 없습니다.' : '아티스트가 없습니다.';
-        container.innerHTML = `
-          <div class="empty-state">
-            <span class="material-symbols-rounded icon">${q ? 'search_off' : 'person_off'}</span>
-            <p>${message}</p>
-          </div>
-        `;
-      } else {
-        items.forEach(group => {
-          const artistCover = artistCovers[group.name] || '';
-          const row = this.createCollectionRow({
-            title: group.name,
-            contextType: 'artist',
-            contextId: `artist:${group.name}`,
-            coverData: artistCover,
-            fallbackIcon: 'person',
-            artworkClass: 'artist-list-art artist-artwork',
-            secondaryText: this.getCollectionSubtitle('artist', group),
-            onOpen: () => this.openArtistDetail(group.name),
-            onLongPress: () => this.openArtistMenu(group.name, group.tracks),
-            actionsHtml: ''
-          });
-          container.appendChild(row);
-        });
-      }
-    }
+    document.getElementById('current-sort-label').textContent = this.sortOptions[this.state.activeSort] || '최근 추가순';
+    const rows = browseItems(this, this.state.activeFilter, query);
+    document.getElementById('library-list').classList.toggle('grid-view', rows.length > 0 && this.state.activeViewMode === 'grid');
+    this.browse.library(rows);
   }
 
-  getAlbumGroups() {
+  albumTypeLabel(id) {
+    return ALBUM_TYPES.get(this.albumReleases.get(id)?.type);
+  }
+
+  getAlbumById(onlyId) {
+    if (!onlyId) return null;
+    return this.getAlbumGroups({ onlyId })[0] || null;
+  }
+
+  getAlbumDetailGroups(albumId) {
+    // Related cards only need metadata. Order the tracks of the open album alone.
+    const albums = this.getAlbumGroups({ sortTracks: false });
+    const current = albums.find(album => album.id === albumId);
+    if (current && !this.albumCollections.has(albumId)) {
+      current.tracks = orderAlbumTracks(current.tracks, this.getStoredAlbumTrackOrders()[albumId]);
+    }
+    return albums;
+  }
+
+  getAlbumGroups({ onlyId, sortTracks = true } = {}) {
     const groups = new Map();
     const albumCovers = this.getStoredAlbumCovers();
-    const savedOrders = this.getStoredAlbumTrackOrders();
+    const savedOrders = sortTracks ? this.getStoredAlbumTrackOrders() : null;
 
-    this.state.tracks.forEach(track => {
-      const name = (track.album || '').trim();
+    const customOnly = onlyId && this.albumCollections.has(onlyId);
+    for (const track of customOnly ? [] : this.state.tracks) {
       const id = albumTagId(track);
-      if (!id || this.albumCollections.has(id)) return;
-      const artist = (track.artist || 'Unknown Artist').trim() || 'Unknown Artist';
-      if (!groups.has(id)) groups.set(id, { id, name, artist, tracks: [], coverData: '', lastPlayedAt: 0, addedAt: 0 });
-      const group = groups.get(id);
+      if (!id || (onlyId && id !== onlyId) || this.albumCollections.has(id)) continue;
+      let group = groups.get(id);
+      if (!group) {
+        const name = track.album.trim();
+        const artist = track.artist?.trim() || 'Unknown Artist';
+        group = { id, name, artist, tracks: [], coverData: '', lastPlayedAt: 0, addedAt: 0 };
+        groups.set(id, group);
+      }
       group.tracks.push(track);
       if (!group.coverData && track.artworkData) group.coverData = track.artworkData;
       group.lastPlayedAt = Math.max(group.lastPlayedAt, track.lastPlayedAt || 0);
       group.addedAt = Math.max(group.addedAt, track.addedAt || 0);
-    });
+    }
 
     for (const [id, record] of this.albumCollections) {
-      if (record.deleted) continue;
-      const tracks = record.trackIds.map(trackId => this.getTrackById(trackId)).filter(Boolean);
+      if (record.deleted || (onlyId && id !== onlyId)) continue;
+      const tracks = this.tracksByIds(record.trackIds);
       const artists = new Set(tracks.map(track => track.artist?.trim()).filter(Boolean));
       const artist = record.artist || (artists.size > 1 ? '여러 아티스트' : [...artists][0]) || '';
       groups.set(id, {
-        id, name: record.name, artist, tracks, addedAt: record.createdAt,
+        id,
+        name: record.name,
+        artist,
+        tracks,
+        addedAt: record.createdAt,
         lastPlayedAt: tracks.reduce((latest, track) => Math.max(latest, track.lastPlayedAt || 0), 0),
         coverData: tracks.find(track => track.artworkData)?.artworkData || ''
       });
     }
     for (const group of groups.values()) {
       if (albumCovers[group.id]) group.coverData = albumCovers[group.id];
-      if (this.albumCollections.has(group.id)) continue;
-      const savedOrder = savedOrders[group.id];
-      if (Array.isArray(savedOrder) && savedOrder.length) {
-        const rank = new Map(savedOrder.map((trackId, index) => [trackId, index]));
-        group.tracks.sort((a, b) => {
-          const ai = rank.has(a.id) ? rank.get(a.id) : Number.MAX_SAFE_INTEGER;
-          const bi = rank.has(b.id) ? rank.get(b.id) : Number.MAX_SAFE_INTEGER;
-          return ai - bi;
-        });
-      } else {
-        group.tracks = group.tracks.map((track, index) => ({ track, index })).sort((a, b) => {
-          const ad = Number.parseInt(a.track.discNumber, 10);
-          const bd = Number.parseInt(b.track.discNumber, 10);
-          const at = Number.parseInt(a.track.trackNumber, 10);
-          const bt = Number.parseInt(b.track.trackNumber, 10);
-          const hasNumbers = Number.isFinite(ad) || Number.isFinite(bd) || Number.isFinite(at) || Number.isFinite(bt);
-          if (!hasNumbers) return a.index - b.index;
-          return (Number.isFinite(ad) ? ad : 1) - (Number.isFinite(bd) ? bd : 1)
-            || (Number.isFinite(at) ? at : Number.MAX_SAFE_INTEGER) - (Number.isFinite(bt) ? bt : Number.MAX_SAFE_INTEGER)
-            || a.index - b.index;
-        }).map(item => item.track);
+      if (sortTracks && !this.albumCollections.has(group.id)) {
+        group.tracks = orderAlbumTracks(group.tracks, savedOrders[group.id]);
       }
     }
     return [...groups.values()];
@@ -4757,64 +4358,49 @@ class App {
   getAlbumForTrack(track) {
     if (!track) return null;
     const id = this.albumIdForTrack(track);
-    return this.getAlbumGroups().find(album => album.id === id) || null;
+    return this.getAlbumById(id);
   }
 
   openAlbumMenu(albumId) {
-    const album = this.getAlbumGroups().find(item => item.id === albumId);
+    const album = this.getAlbumById(albumId);
     if (!album) return;
-    this.state.albumMenuId = albumId;
     document.getElementById('album-sheet-title').textContent = album.name;
     document.getElementById('album-sheet-artist').textContent = album.artist;
     this.setCoverElement(document.getElementById('album-sheet-art'), album.coverData || '', 'album');
     const list = document.getElementById('album-sheet-menu-items');
     list.innerHTML = `
-      <button type="button" class="sheet-menu-item clickable" id="btn-album-members"><span class="material-symbols-rounded" aria-hidden="true">library_music</span><span>수록곡 편집하기</span></button>
-      <button type="button" class="sheet-menu-item clickable" id="btn-album-release-edit"><span class="material-symbols-rounded" aria-hidden="true">edit</span><span>앨범 정보 편집하기</span></button>
-      <div class="sheet-menu-item clickable" id="btn-album-edit-order"><span class="material-symbols-rounded">format_list_numbered</span><span>순서 편집하기</span></div>
-      <div class="sheet-menu-item clickable" id="btn-album-cover-edit"><span class="material-symbols-rounded">image</span><span>커버 변경하기</span></div>
-      <div class="sheet-menu-item clickable" id="btn-album-go-artist"><span class="material-symbols-rounded">person</span><span>아티스트로 이동하기</span></div>
-      <div class="sheet-menu-item clickable" id="btn-album-add-queue"><span class="material-symbols-rounded">queue</span><span>다음 재생목록에 추가하기</span></div>
-      <div class="sheet-menu-item clickable" id="btn-album-add-playlist"><span class="material-symbols-rounded">playlist_add</span><span>플레이리스트에 추가하기</span></div>
-      <button type="button" class="sheet-menu-item clickable destructive-menu-item" id="btn-album-delete"><span class="material-symbols-rounded" aria-hidden="true">delete</span><span>앨범 삭제하기</span></button>`;
+      <button type="button" class="sheet-menu-item clickable" id="btn-album-members"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add-circle"/></svg><span>이 앨범에 추가</span></button>
+      <div class="sheet-menu-item clickable" id="btn-album-edit-order"><svg class="action-glyph" aria-hidden="true"><use href="#icon-reorder"/></svg><span>앨범 순서 편집</span></div>
+      <button type="button" class="sheet-menu-item clickable" id="btn-album-sort"><svg class="action-glyph" aria-hidden="true"><use href="#icon-sort"/></svg><span>앨범 순서 정렬 기준</span></button>
+      <button type="button" class="sheet-menu-item clickable" id="btn-album-release-edit"><svg class="action-glyph" aria-hidden="true"><use href="#icon-edit"/></svg><span>이름 및 세부정보</span></button>
+      <div class="sheet-menu-item clickable" id="btn-album-cover-edit"><svg class="action-glyph" aria-hidden="true"><use href="#icon-cover"/></svg><span>커버 이미지 변경</span></div>
+      <div class="sheet-menu-item clickable" id="btn-album-go-artist"><svg class="action-glyph" aria-hidden="true"><use href="#icon-artist"/></svg><span>아티스트로 이동하기</span></div>
+      <div class="sheet-menu-item clickable" id="btn-album-add-queue"><svg class="action-glyph" aria-hidden="true"><use href="#icon-enqueue"/></svg><span>재생목록에 추가하기</span></div>
+      <div class="sheet-menu-item clickable" id="btn-album-add-playlist"><svg class="action-glyph" aria-hidden="true"><use href="#icon-add-circle"/></svg><span>플레이리스트에 추가</span></div>
+      <button type="button" class="sheet-menu-item clickable destructive-menu-item" id="btn-album-delete"><svg class="action-glyph" aria-hidden="true"><use href="#icon-delete"/></svg><span>앨범 삭제하기</span></button>`;
     const overlay = document.getElementById('album-sheet-overlay');
+    this.browse.membershipAction('album', album.id, list.querySelector('#btn-album-go-artist'));
+    this.browse.pinAction('album', album.id, list.querySelector('#btn-album-delete'));
     list.querySelector('#btn-album-delete').onclick = () => {
       this.closeSheet('album-sheet-overlay');
-      this.showModal('앨범 삭제', `<p>‘${escapeHtml(album.name)}’ 앨범을 삭제할까요?</p><p class="editor-help-text">수록곡은 보관함에 남습니다.</p>`, async () => {
-        const confirm = document.getElementById('btn-modal-confirm');
-        confirm.disabled = true;
-        try {
-          await this.deleteAlbum(album.id);
-        } catch {
-          confirm.disabled = false;
-          alert('앨범을 삭제하지 못했습니다. 다시 시도해 주세요.');
-          return;
-        }
-        this.closeSheet('modal-overlay');
-        this.state.albumMenuId = null;
-        if (this.state.albumDetailId === album.id) this.state.albumDetailId = null;
-        this.state.detailBackStack = this.state.detailBackStack.filter(entry => entry.detailId !== album.id || entry.view !== 'album-detail');
-        if (this.state.activeView === 'album-detail') this.navigateBackFromDetail();
-        else this.renderAll();
-        const playing = this.getCurrentTrack();
-        if (playing) {
-          this.syncNativeQueue();
-          this.updatePlayerUI(playing);
-          this.updateMediaSession(playing);
-        }
-      });
+      this.confirmAlbumDeletion(album);
     };
     list.querySelector('#btn-album-members').onclick = () => {
       this.closeSheet('album-sheet-overlay');
-      this.openAlbumCollectionEditor(album);
+      this.openAlbumWorkspace(album, 'add');
     };
     list.querySelector('#btn-album-release-edit').onclick = () => {
       this.closeSheet('album-sheet-overlay');
-      this.openAlbumReleaseEditor(album.id);
+      this.openAlbumDetailsEditor(album);
+    };
+    list.querySelector('#btn-album-sort').onclick = () => {
+      this.closeSheet('album-sheet-overlay');
+      if (this.state.activeView !== 'album-detail' || this.state.albumDetailId !== albumId) this.openAlbumDetail(albumId);
+      this.openSortSheet('album');
     };
     list.querySelector('#btn-album-edit-order').onclick = () => {
       this.closeSheet('album-sheet-overlay');
-      this.openAlbumTrackEditor(album.id);
+      this.openAlbumWorkspace(album, 'edit');
     };
     list.querySelector('#btn-album-cover-edit').onclick = () => {
       this.closeSheet('album-sheet-overlay');
@@ -4827,66 +4413,111 @@ class App {
       this.openArtistDetail(album.artist);
     };
     list.querySelector('#btn-album-add-queue').onclick = async () => {
-      this.state.queue.push(...album.tracks);
-      await this.storage.saveStateKey('queue', this.state.queue);
-      this.syncNativeQueue();
-      this.refreshQueueIfOpen();
+      const inAlbum = this.state.activeView === 'album-detail' && this.state.albumDetailId === albumId;
+      await this.appendToQueue(inAlbum ? this.getVisibleAlbumTracks(albumId) : album.tracks);
       this.closeSheet('album-sheet-overlay');
     };
     list.querySelector('#btn-album-add-playlist').onclick = () => {
       this.closeSheet('album-sheet-overlay');
-      this.openAddAlbumToPlaylistModal(album);
+      openPlaylistPicker(
+        this,
+        album.tracks.map(track => track.id)
+      );
     };
     overlay.classList.add('active');
     this.sendNativeMessage('overlay', { open: true, type: 'album-sheet' });
     setTimeout(() => this.safeApplyMarquee(), 30);
   }
 
-  openAlbumReleaseEditor(albumId) {
-    const options = [...ALBUM_TYPES].map(([key, label]) => `<option value="${key}">${label}</option>`).join('');
-    this.showModal('앨범 정보 편집', `
-      <label for="album-release-type">앨범 유형</label>
-      <select class="form-input" id="album-release-type"><option value="">미지정</option>${options}</select>
-      <label for="album-release-date">발매일</label>
-      <input class="form-input" type="date" id="album-release-date" min="0001-01-01" max="9999-12-31">`, async () => {
-      if (!dateInput.reportValidity()) return;
-      const release = albumReleaseInfo({ type: typeInput.value, date: dateInput.value });
-      const confirm = document.getElementById('btn-modal-confirm');
-      confirm.disabled = true;
-      try {
-        await this.storage.saveStateKey(ALBUM_RELEASE_PREFIX + albumId, release);
-      } catch {
-        confirm.disabled = false;
-        alert('앨범 정보를 저장하지 못했습니다. 다시 시도해 주세요.');
-        return;
+  albumCollectionForEdit(album) {
+    return (
+      this.albumCollections.get(album.id) || {
+        name: album.name,
+        artist: album.artist,
+        createdAt: album.addedAt || Date.now(),
+        trackIds: album.tracks.map(track => track.id)
       }
-      this.albumReleases.set(albumId, release);
-      if (this.state.activeView === 'album-detail' && this.state.albumDetailId === albumId) {
-        this.renderAlbumRelease(albumId);
-        this.updateCollectionDetailScroll();
-      }
-      if (dateInput.isConnected) {
-        this.closeSheet('modal-overlay');
-        this.sendNativeMessage('overlay', { open: false, type: 'modal' });
+    );
+  }
+
+  refreshEditedAlbum(albumId) {
+    const inAlbum = this.state.activeView === 'album-detail' && this.state.albumDetailId === albumId;
+    this.openAlbumDetail(albumId, inAlbum ? { rememberBack: false, restore: this.captureViewPosition() } : {});
+    const playing = this.getCurrentTrack();
+    if (playing) {
+      this.syncNativeQueue();
+      this.updatePlayerUI(playing);
+      this.updateMediaSession(playing);
+    }
+  }
+
+  openAlbumDetailsEditor(album) {
+    const albumId = album.id;
+    const release = this.albumReleases.get(albumId) || {};
+    const record = this.albumCollectionForEdit(album);
+    const options = [...ALBUM_TYPES]
+      .map(([key, label]) => `<option value="${key}"${key === release.type ? ' selected' : ''}>${label}</option>`)
+      .join('');
+    openCollectionDetails(this, {
+      name: album.name,
+      description: release.description,
+      drawCover: art => this.setCoverElement(art, this.getStoredAlbumCovers()[albumId] || album.coverData, 'album'),
+      editCover: () => this.openAlbumCoverEditor(albumId),
+      extraFields: `<label>앨범 아티스트<input name="artist" value="${escapeHtml(record.artist || '')}" placeholder="미입력 시 수록곡 기준"></label>
+        <label>앨범 유형<select name="type"><option value="">미지정</option>${options}</select></label>
+        <label>발매일<input type="date" name="date" min="0001-01-01" max="9999-12-31" value="${escapeHtml(release.date || '')}"></label>`,
+      deleteLabel: '앨범 삭제하기',
+      remove: () => this.confirmAlbumDeletion(album),
+      save: async data => {
+        const artist = data.artist.trim();
+        const info = albumReleaseInfo(data);
+        const entries = [{ key: ALBUM_RELEASE_PREFIX + albumId, value: info }];
+        const changed = data.name !== record.name || artist !== record.artist;
+        const collection = { ...this.albumCollectionForEdit(album), name: data.name, artist };
+        if (changed) entries.push({ key: ALBUM_COLLECTION_PREFIX + albumId, value: collection });
+        await this.storage.saveStateEntries(entries);
+        if (changed) {
+          this.albumCollections.set(albumId, collection);
+          this._assignedAlbums = null;
+        }
+        this.albumReleases.set(albumId, info);
+        this.refreshEditedAlbum(albumId);
       }
     });
-    const typeInput = document.getElementById('album-release-type');
-    const dateInput = document.getElementById('album-release-date');
-    const saved = this.albumReleases.get(albumId);
-    typeInput.value = saved?.type || '';
-    dateInput.value = saved?.date || '';
   }
 
   renderAlbumRelease(albumId) {
     const label = document.getElementById('album-release-info');
     const release = this.albumReleases.get(albumId);
-    const parts = [ALBUM_TYPES.get(release?.type)];
+    const description = document.getElementById('album-description');
+    description.textContent = release?.description || '';
+    description.hidden = !description.textContent;
+    const parts = [this.albumTypeLabel(albumId)];
     if (release?.date) {
-      const [year, month, day] = release.date.split('-').map(Number);
-      parts.push(`${day} ${month}월${year === new Date().getFullYear() ? '' : ' ' + year}`);
+      const [year, month, day] = release.date.split('-');
+      const prefix = Number(year) === new Date().getFullYear() ? '' : `${year}년 `;
+      parts.push(`${prefix}${Number(month)}월 ${Number(day)}일`);
     }
     label.textContent = parts.filter(Boolean).join(' • ');
     label.hidden = !label.textContent;
+  }
+
+  confirmAlbumDeletion(album) {
+    this.confirmDeletion('앨범', `${album.name}을(를) 삭제하시겠어요? 수록곡은 보관함에 남습니다.`, async () => {
+      await this.deleteAlbum(album.id);
+      if (this.state.albumDetailId === album.id) this.state.albumDetailId = null;
+      this.state.detailBackStack = this.state.detailBackStack.filter(
+        entry => entry.detailId !== album.id || entry.view !== 'album-detail'
+      );
+      if (this.state.activeView === 'album-detail') this.navigateBackFromDetail();
+      else this.renderAll();
+      const playing = this.getCurrentTrack();
+      if (playing) {
+        this.syncNativeQueue();
+        this.updatePlayerUI(playing);
+        this.updateMediaSession(playing);
+      }
+    });
   }
 
   async deleteAlbum(id) {
@@ -4894,15 +4525,12 @@ class App {
       await this.storage.deleteStateKey(ALBUM_COLLECTION_PREFIX + id);
       this.albumCollections.delete(id);
     } else {
-      // The unchanged file tags would otherwise recreate the album on the next render.
       await this.saveAlbumCollection(id, { deleted: true, trackIds: [] });
     }
     this._assignedAlbums = null;
     this.albumReleases.delete(id);
-    const cleanup = [
-      this.storage.deleteStateKey(ALBUM_RELEASE_PREFIX + id),
-      this.storage.deleteCoverSource('album:' + id)
-    ];
+    const cleanup = [this.storage.deleteStateKey(ALBUM_RELEASE_PREFIX + id), this.storage.deleteCoverSource('album:' + id)];
+    if (this.libraryPreferences.members.has('album:' + id)) cleanup.push(this.browse.setMember('album:' + id, false));
     for (const field of ['auraAlbumCovers', 'auraAlbumTrackOrder']) {
       try {
         const values = this.getStoredLocalObject(field);
@@ -4926,183 +4554,83 @@ class App {
   }
 
   openCreateAlbumModal() {
-    this.showModal('새 앨범', '<div class="modal-body-scroll"><input class="form-input" id="collection-name" type="text" aria-label="앨범 이름" placeholder="이름 입력" required></div>', async () => {
-      const name = input.value.trim();
-      if (!name) {
-        input.setCustomValidity('앨범 이름을 입력해 주세요.');
-        input.reportValidity();
-        return;
-      }
-      const id = 'album_' + (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'));
-      const confirm = document.getElementById('btn-modal-confirm');
-      confirm.disabled = true;
-      try {
+    openNameDialog(this, {
+      type: '앨범',
+      names: this.getAlbumGroups({ sortTracks: false }).map(album => album.name),
+      save: async name => {
+        const id = 'album_' + (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'));
         await this.saveAlbumCollection(id, { name, artist: '', trackIds: [], createdAt: Date.now() });
-      } catch {
-        if (input.isConnected) confirm.disabled = false;
-        alert('앨범을 저장하지 못했습니다. 다시 시도해 주세요.');
-        return;
-      }
-      if (input.isConnected && document.getElementById('modal-overlay').classList.contains('active')) {
-        this.closeSheet('modal-overlay');
         this.openAlbumDetail(id);
       }
     });
-    const input = document.getElementById('collection-name');
-    input.oninput = () => input.setCustomValidity('');
   }
 
-  openAlbumCollectionEditor(album) {
-    const record = this.albumCollections.get(album.id);
-    const selected = new Set(album.tracks.map(track => track.id));
-    const choices = this.state.tracks.map(track => `
-      <label class="custom-checkbox-label">
-        <input type="checkbox" value="${escapeHtml(track.id)}" ${selected.has(track.id) ? 'checked' : ''}>
-        <span>${escapeHtml(track.title)} · ${escapeHtml(track.artist || '알 수 없는 아티스트')}</span>
-      </label>`).join('');
-    this.showModal('수록곡 편집', `
-      <div class="modal-body-scroll">
-        <label for="collection-name">앨범 이름</label>
-        <input class="form-input" id="collection-name" required value="${escapeHtml(album?.name || '')}">
-        <label for="collection-artist">앨범 아티스트</label>
-        <input class="form-input" id="collection-artist" placeholder="미입력 시 수록곡 기준" value="${escapeHtml(record ? record.artist : album?.artist || '')}">
-        <label for="album-track-search">수록곡 선택</label>
-        <input class="form-input" type="search" id="album-track-search" placeholder="곡 또는 아티스트 검색">
-        <div id="album-track-choices">${choices || '<p>보관함에 곡이 없습니다.</p>'}</div>
-      </div>`, async () => {
-      if (!nameInput.value.trim()) {
-        nameInput.setCustomValidity('앨범 이름을 입력해 주세요.');
-        nameInput.reportValidity();
-        return;
-      }
-      const checked = new Set(Array.from(list.querySelectorAll('input:checked'), input => input.value));
-      const original = album?.tracks.map(track => track.id) || [];
-      const trackIds = [...new Set([...original, ...checked])].filter(id => checked.has(id) && this.getTrackById(id));
-      const id = album.id;
-      const confirm = document.getElementById('btn-modal-confirm');
-      confirm.disabled = true;
-      try {
-        await this.saveAlbumCollection(id, {
-          name: nameInput.value.trim(), artist: artistInput.value.trim(), trackIds,
-          createdAt: record?.createdAt || album?.addedAt || Date.now()
-        });
-      } catch {
-        if (nameInput.isConnected) confirm.disabled = false;
-        alert('앨범을 저장하지 못했습니다. 다시 시도해 주세요.');
-        return;
-      }
-      const playing = this.getCurrentTrack();
-      if (playing) {
-        this.syncNativeQueue();
-        this.updatePlayerUI(playing);
-        this.updateMediaSession(playing);
-      }
-      if (!nameInput.isConnected || !document.getElementById('modal-overlay').classList.contains('active')) return;
-      this.closeSheet('modal-overlay');
-      const inAlbum = this.state.activeView === 'album-detail' && this.state.albumDetailId === id;
-      this.openAlbumDetail(id, inAlbum ? { rememberBack: false, restore: this.captureViewPosition() } : {});
-    });
-    const nameInput = document.getElementById('collection-name');
-    const artistInput = document.getElementById('collection-artist');
-    const list = document.getElementById('album-track-choices');
-    nameInput.oninput = () => nameInput.setCustomValidity('');
-    document.getElementById('album-track-search').oninput = event => {
-      const query = event.target.value.trim().toLocaleLowerCase();
-      for (const label of list.children) {
-        if (label.tagName === 'LABEL') label.hidden = !label.textContent.toLocaleLowerCase().includes(query);
-      }
-    };
-  }
-
-  openAlbumTrackEditor(albumId) {
-    const album = this.getAlbumGroups().find(item => item.id === albumId);
-    if (!album) return;
-    const tracksHtml = album.tracks.map(track => `
-      <div class="drag-item album-drag-item" data-id="${escapeHtml(track.id)}">
-        <button type="button" class="btn-icon drag-handle clickable" aria-label="순서 변경"><span class="material-symbols-rounded">drag_handle</span></button>
-        <div class="track-main"><div class="track-title-viewport"><div class="track-title marquee-content">${escapeHtml(track.title)}</div></div><div class="track-artist-viewport"><div class="track-artist marquee-content">${escapeHtml(track.artist)}</div></div></div>
-      </div>`).join('');
-    this.showModal('앨범 수록곡 순서 편집', `<p class="editor-help-text">왼쪽의 = 버튼을 누른 상태로 위아래로 움직여 순서를 변경하세요.</p><div class="modal-body-scroll playlist-edit-scroll"><div id="album-drag-list">${tracksHtml || '<p>음악이 없습니다.</p>'}</div></div>`, async () => {
-      const list = document.getElementById('album-drag-list');
-      if (list) {
-        const order = [...list.querySelectorAll('.album-drag-item')].map(el => el.dataset.id);
-        const record = this.albumCollections.get(albumId);
-        const confirm = document.getElementById('btn-modal-confirm');
-        confirm.disabled = true;
-        try {
-          if (record) {
-            await this.saveAlbumCollection(albumId, { ...record, trackIds: order });
-          } else {
-            const orders = { ...this.getStoredAlbumTrackOrders(), [albumId]: order };
-            localStorage.setItem('auraAlbumTrackOrder', JSON.stringify(orders));
-          }
-        } catch {
-          if (list.isConnected) confirm.disabled = false;
-          alert('곡 순서를 저장하지 못했습니다. 다시 시도해 주세요.');
-          return;
+  openAlbumWorkspace(album, mode) {
+    const record = this.albumCollectionForEdit(album);
+    openCollectionWorkspace(this, {
+      mode,
+      title: mode === 'edit' ? '앨범 수록곡 순서 편집' : '이 앨범에 추가',
+      trackIds: record.trackIds,
+      allowRemove: true,
+      artworkContext: { type: 'album', id: album.id },
+      saveTracks: async ids => {
+        const collection = this.albumCollections.get(album.id);
+        if (mode === 'add' || collection || ids.length !== record.trackIds.length) {
+          await this.saveAlbumCollection(album.id, { ...(collection || record), trackIds: ids });
+        } else {
+          const orders = { ...this.getStoredAlbumTrackOrders(), [album.id]: ids };
+          localStorage.setItem('auraAlbumTrackOrder', JSON.stringify(orders));
         }
-        if (!list.isConnected) return;
-        this.renderAlbumTracks(albumId);
-        this.renderLibrary(document.getElementById('library-search-input')?.value || '');
+      },
+      afterSave: () => {
+        if (mode === 'edit') this.state.albumSortMode = 'default';
+        this.refreshEditedAlbum(album.id);
       }
-      document.getElementById('modal-overlay').classList.remove('active');
     });
-    const list = document.getElementById('album-drag-list');
-    if (list) this.setupHandleReorder(list, '.album-drag-item');
-    setTimeout(() => this.safeApplyMarquee(), 30);
   }
 
   openAlbumCoverEditor(albumId) {
-    const album = this.getAlbumGroups().find(item => item.id === albumId);
+    const album = this.getAlbumById(albumId);
     if (!album) return;
-    this.openCoverEditor({
-      title: '앨범 커버 변경', inputId: 'album-cover-file', previewId: 'album-cover-preview', icon: 'album',
-      currentData: album.coverData || '', sourceKey: `album:${albumId}`,
-      extraHTML: '<p class="editor-help-text">앨범 커버는 이 앨범의 커버를 따르는 곡에도 적용됩니다.</p>',
-      onSave: async ({ cropData }) => {
-        if (!cropData) { alert('이미지를 선택하거나 기존 사진을 조절해주세요.'); throw new Error('커버 이미지가 없습니다.'); }
-        const covers = { ...this.getStoredAlbumCovers(), [albumId]: cropData };
+    this.openCollectionCoverEditor({
+      title: '앨범 커버 편집',
+      renderPreview: preview => this.setCoverElement(preview, album.coverData, 'album'),
+      hasCustomCover: Boolean(this.getStoredAlbumCovers()[albumId]),
+      sourceKey: `album:${albumId}`,
+      onChange: data => {
+        const covers = { ...this.getStoredAlbumCovers() };
+        if (data) covers[albumId] = data;
+        else delete covers[albumId];
         localStorage.setItem('auraAlbumCovers', JSON.stringify(covers));
       },
-      afterSave: async () => {
-        this.renderAlbumTracks(albumId);
-        this.renderLibrary(document.getElementById('library-search-input')?.value || '');
-        const refreshed = this.getAlbumGroups().find(item => item.id === albumId);
-        if (refreshed) {
+      afterChange: () => {
+        this.renderAll();
+        if (this.state.activeView === 'album-detail' && this.state.albumDetailId === albumId) {
+          const refreshed = this.getAlbumDetailGroups(albumId);
+          this.renderAlbumTracks(albumId, refreshed);
           const artwork = document.getElementById('album-detail-cover');
-          this.setCoverElement(artwork, refreshed.coverData || '', 'album');
+          this.setCoverElement(artwork, refreshed.find(item => item.id === albumId)?.coverData, 'album');
           if (this._collectionDetail?.artwork === artwork) {
             this.updateCollectionDetailArtworkColor(this._collectionDetail);
           }
         }
+        const playing = this.getCurrentTrack();
+        if (playing) {
+          this.syncNativeQueue();
+          this.updatePlayerUI(playing);
+          this.updateMediaSession(playing);
+        }
       }
     });
   }
 
-  openAddAlbumToPlaylistModal(album) {
-    const html = this.state.playlists.map(playlist => `
-      <button class="btn-secondary clickable" style="width:100%;margin-bottom:8px;text-align:left" data-id="${playlist.id}">${escapeHtml(playlist.name)}</button>`).join('');
-    this.showModal('플레이리스트 선택', `<div class="modal-body-scroll playlist-order-scroll">${html || '<p style="color:var(--text-secondary);text-align:center;">플레이리스트가 없습니다.</p>'}</div>`, null);
-    document.querySelectorAll('#modal-body .btn-secondary').forEach(button => {
-      button.onclick = async () => {
-        const playlist = this.getPlaylist(button.dataset.id);
-        if (playlist) {
-          const existing = new Set(playlist.trackIds);
-          const newIds = album.tracks.map(track => track.id).filter(id => !existing.has(id));
-          playlist.trackIds.push(...newIds);
-          await this.storage.savePlaylist(playlist);
-        }
-        document.getElementById('modal-overlay').classList.remove('active');
-      };
-    });
-  }
-
   openAlbumDetail(albumId, { rememberBack = true, restore } = {}) {
-    const albums = this.getAlbumGroups();
+    const albums = this.getAlbumDetailGroups(albumId);
     const album = albums.find(item => item.id === albumId);
     if (!album) return false;
     if (rememberBack) this.rememberDetailBackView('album-detail', albumId);
     this.state.albumDetailId = albumId;
+    this.state.albumSortMode = restore?.sortMode || 'default';
     const albumMoreButton = document.getElementById('btn-album-more');
     if (albumMoreButton) albumMoreButton.onclick = () => this.openAlbumMenu(albumId);
     document.getElementById('album-detail-title').textContent = album.name;
@@ -5111,9 +4639,10 @@ class App {
     this.renderAlbumTracks(albumId, albums);
     document.getElementById('btn-play-album').onclick = () => {
       const tracks = this.getVisibleAlbumTracks(albumId);
-      const isCurrentAlbum = this.state.currentTrackId
-        && this.state.playbackContext?.type === 'album'
-        && String(this.state.playbackContext.id) === String(album.id);
+      const isCurrentAlbum =
+        this.state.currentTrackId &&
+        this.state.playbackContext?.type === 'album' &&
+        String(this.state.playbackContext.id) === String(album.id);
       if (isCurrentAlbum) {
         this.player.togglePlay();
         return;
@@ -5122,10 +4651,7 @@ class App {
     };
     document.getElementById('btn-shuffle-album').onclick = () => {
       const tracks = this.getVisibleAlbumTracks(albumId);
-      if (tracks.length) {
-        const shuffled = [...tracks].sort(() => Math.random() - 0.5);
-        this.playTrack(shuffled[0], shuffled, 0, { type: 'album', id: album.id, name: album.name });
-      }
+      this.playShuffled(tracks, { type: 'album', id: album.id, name: album.name });
     };
     this.updatePlaylistPlayButton();
     this.switchView('album-detail', { restore });
@@ -5135,23 +4661,31 @@ class App {
   }
 
   getVisibleAlbumTracks(albumId) {
-    const album = this.getAlbumGroups().find(item => item.id === albumId);
+    const album = this.getAlbumById(albumId);
     if (!album) return [];
-    return [...album.tracks];
+    return this.sortedCollectionTracks(album.tracks, this.state.albumSortMode);
   }
 
-  renderAlbumTracks(albumId, albums = this.getAlbumGroups()) {
+  renderAlbumTracks(albumId, albums = this.getAlbumDetailGroups(albumId)) {
     const album = albums.find(item => item.id === albumId);
     const container = document.getElementById('album-tracks-container');
     if (!container) return;
-    const tracks = album?.tracks || [];
+    const tracks = this.sortedCollectionTracks(album?.tracks || [], this.state.albumSortMode);
     const duration = formatTotalTime(tracks, { includeSeconds: true });
     document.getElementById('album-track-summary').textContent = `곡 ${tracks.length}개 · ${duration}`;
     this.renderAlbumRelease(albumId);
     container.innerHTML = tracks.length ? '' : '<div class="empty-state"><p>수록곡이 없습니다.</p></div>';
-    tracks.forEach(track => container.appendChild(this.createTrackRow(track, tracks, false, { type: 'album', id: albumId, name: album?.name || track.album || '' })));
+    tracks.forEach((track, i) =>
+      container.appendChild(
+        this.createTrackRow(track, tracks, { type: 'album', id: albumId, name: album?.name || track.album || '' }, null, i)
+      )
+    );
     if (album) {
-      this.setCoverElement(document.getElementById('album-artist-avatar'), this.getStoredLocalObject('auraArtistCovers')[album.artist], 'person');
+      this.setCoverElement(
+        document.getElementById('album-artist-avatar'),
+        this.getStoredLocalObject('auraArtistCovers')[album.artist],
+        'person'
+      );
       document.getElementById('album-detail-title').textContent = album.name;
       document.getElementById('album-detail-artist').textContent = album.artist || '알 수 없는 아티스트';
     }
@@ -5184,90 +4718,24 @@ class App {
     list.replaceChildren(cards);
   }
 
-  openFolderDetail(folderName, { rememberBack = true, restore } = {}) {
-    if (rememberBack) this.rememberDetailBackView('folder-detail', folderName);
-    this.state.folderDetailId =
-      folderName;
-
-    const tracks =
-      this.state.tracks.filter(
-        track =>
-          getTrackFolderName(
-            track
-          ) === folderName
-      );
-
-    document
-      .getElementById(
-        'folder-detail-title'
-      )
-      .textContent =
-      folderName;
-
-    document
-      .getElementById(
-        'folder-detail-sub'
-      )
-      .textContent =
-      `${tracks.length}곡 • ${formatTotalTime(tracks)}`;
-
-    const container =
-      document.getElementById(
-        'folder-tracks-container'
-      );
-
-    const artworkLookup = this.buildArtworkLookup();
-
-    container.innerHTML =
-      tracks.length
-        ? ''
-        : `
-          <div class="empty-state">
-            <p>음악이 없습니다.</p>
-          </div>
-        `;
-
-    tracks.forEach(
-      track =>
-        container.appendChild(
-          this.createTrackRow(
-            track,
-            tracks,
-            false,
-            { type: 'folder', name: folderName, id: 'folder_' + folderName },
-            artworkLookup
-          )
-        )
-    );
-
-    document
-      .getElementById(
-        'btn-play-folder'
-      )
-      .onclick =
-      () => {
-        if (tracks.length) {
-          this.playTrack(
-            tracks[0],
-            tracks,
-            0,
-            {
-              type: 'folder',
-              name: folderName,
-              id: 'folder_' + folderName
-            }
-          );
-        }
-      };
-
-    this.switchView('folder-detail', { restore });
+  rowTitleMarkup(title, showWave) {
+    const text = `<div class="track-title-viewport">
+      <div class="track-title marquee-content">${escapeHtml(title)}</div>
+    </div>`;
+    if (!showWave) return text;
+    return `<div class="track-title-line">
+      <span class="track-wave" aria-hidden="true"><i></i><i></i><i></i></span>
+      ${text}
+    </div>`;
   }
 
   createCollectionRow({
     title,
+    showWave = false,
     contextType,
     contextId,
     coverData = '',
+    artworkMarkup = '',
     fallbackIcon = 'music_note',
     artworkClass = '',
     secondaryText = '',
@@ -5281,7 +4749,7 @@ class App {
     if (contextType) {
       row.dataset.contextType = contextType;
       row.dataset.contextId = contextId;
-      row.classList.toggle('playing', this.isCurrentCollection(contextType, contextId));
+      this.updateTrackRowHighlight(row);
     }
 
     const artworkClasses = ['track-artwork'];
@@ -5289,14 +4757,13 @@ class App {
 
     row.innerHTML = `
       <div class="${artworkClasses.join(' ')}">
-        ${coverData
-          ? `<img src="${coverData}" alt="">`
-          : `<span class="material-symbols-rounded">${fallbackIcon}</span>`}
+        ${
+          artworkMarkup ||
+          (coverData ? `<img src="${coverData}" alt="">` : `<span class="material-symbols-rounded">${fallbackIcon}</span>`)
+        }
       </div>
       <div class="track-main">
-        <div class="track-title-viewport">
-          <div class="track-title marquee-content">${escapeHtml(title)}</div>
-        </div>
+        ${this.rowTitleMarkup(title, showWave)}
         <div class="track-artist-viewport">
           <div class="track-artist marquee-content">${escapeHtml(secondaryText)}</div>
         </div>
@@ -5311,7 +4778,7 @@ class App {
       if (typeof onOpen === 'function') onOpen();
     };
 
-    if (this.state.activeView === 'library' && typeof onLongPress === 'function') {
+    if (typeof onLongPress === 'function') {
       this.bindLongPress(row, onLongPress);
     }
     if (typeof onSetup === 'function') onSetup(row);
@@ -5365,65 +4832,36 @@ class App {
     element.addEventListener('contextmenu', event => {
       if (pressTimer || suppressNextClick) event.preventDefault();
     });
-    element.addEventListener('touchend', event => {
-      if (suppressNextClick && event.cancelable) event.preventDefault();
-    }, { passive: false });
-    element.addEventListener('click', event => {
-      if (!suppressNextClick || event.detail === 0) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      suppressNextClick = false;
-    }, true);
+    element.addEventListener(
+      'touchend',
+      event => {
+        if (suppressNextClick && event.cancelable) event.preventDefault();
+      },
+      { passive: false }
+    );
+    element.addEventListener(
+      'click',
+      event => {
+        if (!suppressNextClick || event.detail === 0) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressNextClick = false;
+      },
+      true
+    );
   }
 
-  createTrackRow(
-    track,
-    contextList = [],
-    isGrid = false,
-    playbackContext = null,
-    artworkLookup = null
-  ) {
-    const row =
-      document.createElement(
-        'div'
-      );
+  createTrackRow(track, contextList = [], playbackContext = null, artworkLookup = null, contextIndex = 0) {
+    const row = document.createElement('div');
 
     row.className = 'track-row clickable';
     row.dataset.id = track.id;
-    const showWave = ['playlist', 'album', 'artist'].includes(playbackContext?.type);
+    const showWave = ['playlist', 'album', 'artist', 'search'].includes(playbackContext?.type);
     if (showWave) {
       row.dataset.contextType = playbackContext.type;
-      row.dataset.contextId = playbackContext.id;
+      if (playbackContext.id != null) row.dataset.contextId = playbackContext.id;
     }
     this.updateTrackRowHighlight(row);
-
-    const allowSelection =
-      this.state.selectionMode &&
-      this.state.activeView === 'library' &&
-      playbackContext?.type === 'library';
-
-    const selectHtml =
-      allowSelection
-        ? `
-          <label
-            class="select-box-wrap"
-            onclick="event.stopPropagation()">
-
-            <input
-              type="checkbox"
-              class="track-select-checkbox"
-              data-id="${track.id}"
-              ${
-                this.state.selectedTrackIds.has(
-                  track.id
-                )
-                  ? 'checked'
-                  : ''
-              }>
-
-          </label>
-        `
-        : '';
 
     let artworkHtml = '';
     if (playbackContext?.type !== 'album') {
@@ -5434,17 +4872,11 @@ class App {
     }
 
     row.innerHTML = `
-      ${selectHtml}
 
       ${artworkHtml}
 
       <div class="track-main">
-        <div class="track-title-line">
-          ${showWave ? '<span class="track-wave" aria-hidden="true"><i></i><i></i><i></i></span>' : ''}
-          <div class="track-title-viewport">
-            <div class="track-title marquee-content">${escapeHtml(track.title)}</div>
-          </div>
-        </div>
+        ${this.rowTitleMarkup(track.title, showWave)}
 
         <div
           class="track-artist-viewport">
@@ -5452,9 +4884,7 @@ class App {
           <div
             class="track-artist marquee-content">
 
-            ${escapeHtml(
-              track.artist
-            )}
+            ${escapeHtml(track.artist)}
 
           </div>
 
@@ -5469,48 +4899,36 @@ class App {
           aria-label="더보기"
           data-id="${track.id}">
 
-          <span
-            class="material-symbols-rounded">
-
-            more_vert
-
-          </span>
+          <svg class="header-icon" aria-hidden="true"><use href="#icon-more"/></svg>
 
         </button>
 
       </div>
     `;
 
+    if (playbackContext?.type === 'playlist') {
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'playlist-track-check';
+      checkbox.setAttribute('aria-label', track.title + ' 선택');
+      row.prepend(checkbox);
+    }
     const playRowTrack = event => {
       event.stopPropagation();
       const context = playbackContext || { type: 'library', name: track.title };
       const list = context.type === 'library' || !contextList.length ? [track] : contextList;
-      const index = Math.max(0, list.findIndex(t => t.id === track.id));
+      const index = list[contextIndex]?.id === track.id ? contextIndex : Math.max(0, list.findIndex(t => t.id === track.id));
       this.playTrack(track, list, index, context);
     };
     row.querySelectorAll('.track-main, .track-artwork').forEach(element => {
       element.onclick = playRowTrack;
     });
 
-    const openTrackMenu = () => this.openTrackContextMenu(track, playbackContext?.type || null);
+    const openTrackMenu = () => this.openTrackContextMenu(track, playbackContext);
     row.querySelector('.more-button').onclick = event => {
       event.stopPropagation();
       openTrackMenu();
     };
-
-    const checkbox =
-      row.querySelector(
-        '.track-select-checkbox'
-      );
-
-    if (checkbox) {
-      checkbox.onchange =
-        () =>
-          this.toggleTrackSelection(
-            track.id,
-            checkbox.checked
-          );
-    }
 
     this.bindLongPress(row, openTrackMenu);
 
@@ -5540,129 +4958,97 @@ class App {
     container.innerHTML = '';
     Object.entries(options).forEach(([value, label]) => {
       const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(currentSort === value));
       button.className = `sort-item clickable ${currentSort === value ? 'active' : ''}`;
-      button.innerHTML = `<span>${label}</span><span class="material-symbols-rounded check-icon">check</span>`;
+      button.innerHTML = `<span>${label}</span><svg class="action-glyph check-icon" aria-hidden="true"><use href="#icon-tick"/></svg>`;
       button.addEventListener('click', () => onSelect(value));
       container.appendChild(button);
     });
   }
 
+  sortedCollectionTracks(tracks, mode) {
+    const ordered = [...tracks];
+    if (mode === 'addedAt_desc') return ordered.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    const keys = {
+      title_asc: track => track.title,
+      artist_asc: track => this.artistDisplayName(track.artist),
+      album_asc: track => this.trackAlbumName(track)
+    };
+    const key = keys[mode];
+    if (!key) return ordered;
+    const collator = new Intl.Collator('ko', { sensitivity: 'base', numeric: true });
+    const values = new Map(ordered.map(track => [track, key(track) || '']));
+    return ordered.sort((a, b) => collator.compare(values.get(a), values.get(b)));
+  }
+
   openSortSheet(type) {
-    const isLib =
-      type === 'library';
-
-    const container =
-      document.getElementById(
-        isLib
-          ? 'sort-menu-items'
-          : 'pl-sort-menu-items'
-      );
-
-    const options = isLib ? this.sortOptions : this.playlistSortOptions;
-    const currentSort = isLib ? this.state.activeSort : this.state.playlistSortMode;
-
-    this.renderSortOptions(container, options, currentSort, async value => {
-      if (isLib) {
-        this.state.activeSort = value;
-        this.state.librarySortMode = value;
+    if (type === 'library') {
+      this.renderSortOptions(document.getElementById('sort-menu-items'), this.sortOptions, this.state.activeSort, async value => {
+        this.state.activeSort = this.state.librarySortMode = value;
         await this.storage.saveStateKey('activeSort', value);
         document.getElementById('sort-sheet-overlay').classList.remove('active');
         this.renderLibrary(document.getElementById('library-search-input').value);
-      } else {
-        this.state.playlistSortMode = value;
-        document.getElementById('pl-sort-sheet-overlay').classList.remove('active');
+      });
+      document.getElementById('sort-sheet-overlay').classList.add('active');
+      return;
+    }
+    const key = type + 'SortMode';
+    const container = document.getElementById('pl-sort-menu-items');
+    const overlay = document.getElementById('pl-sort-sheet-overlay');
+    this.renderSortOptions(container, this.collectionSortOptions, this.state[key], value => {
+      this.state[key] = value;
+      this.closeSheet(overlay.id);
+      if (type === 'album') this.renderAlbumTracks(this.state.albumDetailId);
+      else if (type === 'artist') this.renderArtistTracks(this.state.artistDetailId);
+      else
         this.renderPlaylistTracks(
           this.getPlaylist(this.state.activePlaylistId),
           document.getElementById('playlist-search-input').value
         );
-      }
     });
-
-    document
-      .getElementById(
-        isLib
-          ? 'sort-sheet-overlay'
-          : 'pl-sort-sheet-overlay'
-      )
-      .classList.add('active');
+    container.scrollTop = 0;
+    overlay.classList.add('active');
   }
 
   openTrackContextMenu(track, sourceContext = null) {
-    const currentTrack = this.getTrackById(track?.id) || track;
+    track = this.getTrackById(track?.id) || track;
 
-    track = currentTrack;
+    document.getElementById('sheet-title').textContent = track.title;
 
+    document.getElementById('sheet-artist').textContent = track.artist;
 
-    document
-      .getElementById(
-        'sheet-title'
-      )
-      .textContent =
-      track.title;
-
-    document
-      .getElementById(
-        'sheet-artist'
-      )
-      .textContent =
-      track.artist;
-
-    const container =
-      document.getElementById(
-        'sheet-menu-items'
-      );
+    const container = document.getElementById('sheet-menu-items');
 
     container.innerHTML = '';
 
     this.setCoverElement(
       document.getElementById('sheet-art'),
-      this.getTrackArtworkData(track),
+      this.getTrackArtworkData(track, null, sourceContext),
       'music_note'
     );
 
     const menuItems = [
-      {
-        icon: 'edit',
-        label: '정보 편집하기',
-        action: () => this.openTrackEditor(track)
-      },
-      {
-        icon: 'image',
-        label: '커버 변경하기',
-        action: () => {
-          this.closeSheet('bottom-sheet-overlay');
-          this.openTrackCoverEditor(track);
-        }
-      },
-      {
-        icon: 'playlist_add',
-        label: '플레이리스트에 추가하기',
-        action: () => this.openAddToPlaylistModal(track)
-      },
-      {
-        icon: 'queue',
-        label: '다음 재생목록에 추가하기',
-        action: async () => {
-          this.state.queue.push(track);
-          await this.storage.saveStateKey('queue', this.state.queue);
-          this.syncNativeQueue();
-        }
-      },
-      {
-        icon: 'description',
-        label: '음악 파일 정보 보기',
-        action: () => this.openFileInfo(track)
-      },
-      {
-        icon: 'delete',
-        label: '기기에서 삭제하기',
-        action: () => this.deleteTrack(track.id),
-        color: 'var(--danger-color)'
-      }
+      { icon: 'edit', label: '이름 및 세부정보', action: () => this.openTrackEditor(track, sourceContext) },
+      { icon: 'image', label: '커버 이미지 변경', action: () => this.openTrackCoverEditor(track, sourceContext) },
+      { icon: 'playlist_add', label: '플레이리스트에 추가', action: () => openPlaylistPicker(this, [track.id]) }
     ];
-
-    if (sourceContext !== 'album') {
-      menuItems.splice(5, 0, {
+    if (sourceContext?.type === 'playlist' && this.state.activeView === 'playlist-detail') {
+      const playlist = this.getPlaylist(sourceContext.id);
+      if (playlist)
+        menuItems.push({
+          icon: 'playlist_remove',
+          label: '이 플레이리스트에서 삭제하기',
+          action: () => this.removeFromPlaylist(playlist, id => id === track.id)
+        });
+    }
+    menuItems.push({
+      icon: 'queue',
+      label: '재생목록에 추가하기',
+      action: () => this.appendToQueue([track])
+    });
+    if (sourceContext?.type !== 'album')
+      menuItems.push({
         icon: 'album',
         label: '앨범으로 가기',
         action: () => {
@@ -5671,979 +5057,339 @@ class App {
           else alert('이 곡에 연결된 앨범 정보가 없습니다.');
         }
       });
-    }
-    if (sourceContext !== 'artist') {
-      const fileInfoIndex = menuItems.findIndex(item => item.label === '음악 파일 정보 보기');
-      menuItems.splice(fileInfoIndex, 0, {
+    if (sourceContext?.type !== 'artist')
+      menuItems.push({
         icon: 'person',
         label: '아티스트로 이동하기',
         action: () => this.openArtistDetail(track.artist)
       });
-    }
+    menuItems.push({
+      icon: 'delete',
+      label: '기기에서 삭제하기',
+      action: () => this.confirmTrackDeletion(track.id),
+      color: 'var(--danger-color)'
+    });
 
     menuItems.forEach(item => {
-      const element =
-        document.createElement(
-          'div'
-        );
+      const element = document.createElement('div');
 
-      element.className =
-        'sheet-menu-item clickable';
+      element.className = 'sheet-menu-item clickable';
 
-      element.innerHTML = `
-        <span
-          class="material-symbols-rounded"
-          style="color:${
-            item.color ||
-            'inherit'
-          }">
+      const glyph = {
+        edit: 'edit',
+        image: 'cover',
+        playlist_add: 'add-circle',
+        playlist_remove: 'minus',
+        queue: 'enqueue',
+        album: 'disc',
+        person: 'artist',
+        delete: 'delete'
+      }[item.icon];
+      const icon = glyph
+        ? `<svg class="action-glyph" aria-hidden="true"><use href="#icon-${glyph}"/></svg>`
+        : `<span class="material-symbols-rounded" aria-hidden="true">${item.icon}</span>`;
+      element.innerHTML = `${icon}<span>${item.label}</span>`;
+      if (item.color) element.classList.add('destructive-menu-item');
 
-          ${item.icon}
+      element.onclick = async () => {
+        document.getElementById('bottom-sheet-overlay').classList.remove('active');
+        this.sendNativeMessage('overlay', { open: false, type: 'bottom-sheet' });
 
-        </span>
+        await item.action();
+      };
 
-        <span
-          style="color:${
-            item.color ||
-            'inherit'
-          }">
-
-          ${item.label}
-
-        </span>
-      `;
-
-      element.onclick =
-        async () => {
-          document.getElementById('bottom-sheet-overlay').classList.remove('active');
-          this.sendNativeMessage('overlay', { open: false, type: 'bottom-sheet' });
-
-          await item.action();
-        };
-
-      container.appendChild(
-        element
-      );
+      container.appendChild(element);
     });
 
     document.getElementById('bottom-sheet-overlay').classList.add('active');
     this.sendNativeMessage('overlay', { open: true, type: 'bottom-sheet' });
 
-    setTimeout(
-      () => this.safeApplyMarquee(),
-      50
-    );
-  }
-
-  async deleteTrack(id) {
-    if (!(await showAuraDialog('이 기기에서 완전히 삭제하시겠습니까?', { confirm: true, title: '곡 삭제' }))) return;
-
-    try {
-      await this.deleteTrackById(id);
-      this.renderAll();
-      this.updateSettingsUI();
-    } catch (error) {
-      console.error('[AuraSound] Track deletion failed:', error);
-      alert(error?.message || '곡을 기기에서 삭제하지 못했습니다.');
-    }
+    setTimeout(() => this.safeApplyMarquee(), 50);
   }
 
   openPlaylistDetail(playlist, { rememberBack = true, restore } = {}) {
+    if (this.playlistSelection && this.state.activePlaylistId !== playlist.id) this.setPlaylistSelecting(false);
     if (rememberBack) this.rememberDetailBackView('playlist-detail', playlist.id);
-    this.state.activePlaylistId =
-      playlist.id;
+    this.state.activePlaylistId = playlist.id;
 
     this.state.playlistSortMode = restore?.sortMode || 'default';
 
-    document
-      .getElementById(
-        'playlist-search-input'
-      )
-      .value = restore?.playlistSearch || '';
+    document.getElementById('playlist-search-input').value = restore?.playlistSearch || '';
     document.getElementById('btn-clear-playlist-search')?.classList.add('hidden');
 
-    document
-      .getElementById(
-        'pl-detail-title'
-      )
-      .textContent =
-      playlist.name;
+    document.getElementById('pl-detail-title').textContent = playlist.name;
 
-    document
-      .getElementById(
-        'pl-detail-desc'
-      )
-      .textContent =
-      playlist.description || '';
+    document.getElementById('pl-detail-desc').textContent = playlist.description || '';
 
-    const playlistDetailCover = document.getElementById('pl-detail-cover');
-    this.setCoverElement(
-      playlistDetailCover,
-      playlist.coverData || '',
-      'queue_music'
-    );
+    document.getElementById('pl-detail-cover').innerHTML = this.playlistCoverMarkup(playlist);
 
     this.renderPlaylistTracks(playlist, restore?.playlistSearch || '');
 
     this.switchView('playlist-detail', { restore });
 
-    const playlistSheetArt = document.getElementById('pl-sheet-art');
-    if (playlistSheetArt) {
-      this.setCoverElement(
-        playlistSheetArt,
-        playlist.coverData || '',
-        'queue_music'
-      );
-    }
+    document.getElementById('btn-play-playlist').onclick = () => {
+      const tracks = this.sortedCollectionTracks(this.getTracksForPlaylist(playlist), this.state.playlistSortMode);
 
-    document
-      .getElementById(
-        'btn-play-playlist'
-      )
-      .onclick =
-      () => {
-        const tracks =
-          this.getTracksForPlaylist(
-            playlist
-          );
+      if (tracks.length) {
+        const isCurrentPlaylist =
+          this.state.currentTrackId &&
+          this.state.playbackContext?.type === 'playlist' &&
+          String(this.state.playbackContext.id) === String(playlist.id);
 
-        if (tracks.length) {
-          const isCurrentPlaylist = this.state.currentTrackId
-            && this.state.playbackContext?.type === 'playlist'
-            && String(this.state.playbackContext.id) === String(playlist.id);
-
-          if (isCurrentPlaylist) {
-            this.player.togglePlay();
-            return;
-          }
-
-          this.playTrack(
-            tracks[0],
-            tracks,
-            0,
-            { ...playlist, type: 'playlist' }
-          );
+        if (isCurrentPlaylist) {
+          this.player.togglePlay();
+          return;
         }
-      };
+
+        this.playTrack(tracks[0], tracks, 0, { ...playlist, type: 'playlist' });
+      }
+    };
 
     this.updatePlaylistPlayButton();
 
-    document
-      .getElementById(
-        'btn-shuffle-playlist'
-      )
-      .onclick =
-      () => {
-        const tracks =
-          this.getTracksForPlaylist(
-            playlist
-          );
+    document.getElementById('btn-shuffle-playlist').onclick = () => {
+      const tracks = this.getTracksForPlaylist(playlist);
 
-        if (tracks.length) {
-          const shuffled =
-            [...tracks].sort(
-              () =>
-                Math.random() -
-                0.5
-            );
-
-          this.state.isShuffle =
-            true;
-
-          this.storage.saveStateKey(
-            'isShuffle',
-            true
-          );
-
-          this.playTrack(
-            shuffled[0],
-            shuffled,
-            0,
-            { ...playlist, type: 'playlist' }
-          );
-        }
-      };
-
+      this.playShuffled(tracks, { ...playlist, type: 'playlist' });
+    };
   }
 
-  getTracksForPlaylist(
-    playlist
-  ) {
-    return playlist.trackIds
-      .map(id => this.getTrackById(id))
-      .filter(Boolean);
+  tracksByIds(ids) {
+    return ids.map(id => this.getTrackById(id)).filter(Boolean);
   }
 
-  renderPlaylistTracks(
-    playlist,
-    query = ''
-  ) {
+  getTracksForPlaylist(playlist) {
+    return this.tracksByIds(playlist.trackIds);
+  }
+
+  async savePlaylistTracks(playlist, trackIds) {
+    await this.storage.savePlaylist({ ...playlist, trackIds });
+    playlist.trackIds = trackIds;
+    this.updateTrackSaveButtons();
+  }
+
+  async removeFromPlaylist(playlist, matches) {
+    await this.savePlaylistTracks(
+      playlist,
+      playlist.trackIds.filter((id, index) => !matches(id, index))
+    );
+    if (this.state.activePlaylistId === playlist.id) this.refreshPlaylistTracks(playlist);
+  }
+
+  refreshPlaylistTracks(playlist) {
+    this.renderPlaylistTracks(playlist, document.getElementById('playlist-search-input').value);
+    this.refreshPlaylistCover(playlist);
+  }
+
+  updatePlaylistActionBar() {
+    const bar = document.getElementById('playlist-selection-actions');
+    bar.inert = !this.playlistSelection?.size;
+    bar.classList.toggle('visible', !bar.inert);
+  }
+
+  setPlaylistSelecting(active) {
+    this.playlistSelection = active ? new Set() : null;
+    this.selectionTrackIds = active ? this.getPlaylist(this.state.activePlaylistId).trackIds : null;
+    const list = document.getElementById('playlist-tracks-container');
+    list.classList.toggle('selecting', active);
+    list.querySelectorAll('.playlist-track-check:checked').forEach(box => {
+      box.checked = false;
+    });
+    document.getElementById('btn-pl-select').setAttribute('aria-pressed', String(active));
+    this.updatePlaylistActionBar();
+  }
+
+  bindPlaylistSelection() {
+    const toggle = document.getElementById('btn-pl-select');
+    toggle.onclick = () => this.setPlaylistSelecting(!this.playlistSelection);
+    const list = document.getElementById('playlist-tracks-container');
+    list.addEventListener(
+      'click',
+      event => {
+        const row = event.target.closest('.track-row');
+        if (!this.playlistSelection || !row || event.target.closest('.more-button')) return;
+        event.stopPropagation();
+        const box = row.querySelector('.playlist-track-check');
+        if (event.target !== box) box.checked = !box.checked;
+        const index = Number(row.dataset.playlistIndex);
+        if (box.checked) this.playlistSelection.add(index);
+        else this.playlistSelection.delete(index);
+        this.updatePlaylistActionBar();
+      },
+      true
+    );
+    const bar = document.getElementById('playlist-selection-actions');
+    bar.addEventListener('click', async event => {
+      const action = event.target.closest('button')?.dataset.action;
+      if (!action || !this.playlistSelection) return;
+      const playlist = this.getPlaylist(this.state.activePlaylistId);
+      const selected = this.playlistSelection;
+      const ids = playlist.trackIds.filter((_, index) => selected.has(index));
+      this.setPlaylistSelecting(false);
+      if (action === 'close') return toggle.focus({ preventScroll: true });
+      if (action === 'playlist') return openPlaylistPicker(this, ids);
+      if (action === 'queue') {
+        const tracks = this.tracksByIds(ids);
+        await this.appendToQueue(tracks);
+      } else if (action === 'remove') {
+        await this.removeFromPlaylist(playlist, (_, index) => selected.has(index));
+      }
+    });
+  }
+
+  renderPlaylistTracks(playlist, query = '') {
     if (!playlist) return;
+    if (this.playlistSelection && this.selectionTrackIds !== playlist.trackIds) {
+      this.setPlaylistSelecting(false);
+    }
 
     const sortMode = this.state.playlistSortMode;
-    const sortLabel = this.playlistSortOptions[sortMode] || '기본순';
+    const sortLabel = this.collectionSortOptions[sortMode] || '맞춤형 순서';
     document.getElementById('btn-open-pl-sort')?.setAttribute('aria-label', `정렬 (현재: ${sortLabel})`);
 
-    let tracks =
-      this.getTracksForPlaylist(
-        playlist
-      );
+    let tracks = this.getTracksForPlaylist(playlist);
 
     if (query) {
-      const q =
-        query
-          .toLowerCase();
+      const q = query.toLowerCase();
 
-      tracks =
-        tracks.filter(
-          t =>
-            t.title
-              .toLowerCase()
-              .includes(q) ||
-            t.artist
-              .toLowerCase()
-              .includes(q)
-        );
+      tracks = tracks.filter(t => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q));
     }
 
-    if (sortMode === 'title_asc') {
-      tracks.sort((a, b) => a.title.localeCompare(b.title, 'ko', { sensitivity: 'base' }));
-    } else if (sortMode === 'recent_desc') {
-      tracks.sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0));
-    } else if (sortMode === 'addedAt_desc') {
-      tracks.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
-    }
+    tracks = this.sortedCollectionTracks(tracks, sortMode);
 
-    document
-      .getElementById(
-        'pl-detail-sub'
-      )
-      .textContent =
-      `${tracks.length}곡 • ${formatTotalTime(tracks)}`;
+    document.getElementById('pl-detail-sub').textContent = `${tracks.length}곡 • ${formatTotalTime(tracks)}`;
 
-    const container =
-      document.getElementById(
-        'playlist-tracks-container'
-      );
+    const container = document.getElementById('playlist-tracks-container');
 
     const artworkLookup = this.buildArtworkLookup();
 
-    container.innerHTML =
-      tracks.length
-        ? ''
-        : `
+    container.innerHTML = tracks.length
+      ? ''
+      : `
           <div class="empty-state">
             <p>음악이 없습니다.</p>
           </div>
         `;
 
-    tracks.forEach(
-      track =>
-        container.appendChild(
-          this.createTrackRow(
-            track,
-            tracks,
-            false,
-            { ...playlist, type: 'playlist' },
-            artworkLookup
-          )
-        )
-    );
+    const positions = new Map();
+    for (let index = playlist.trackIds.length - 1; index >= 0; index--) {
+      const id = playlist.trackIds[index];
+      if (!positions.has(id)) positions.set(id, []);
+      positions.get(id).push(index);
+    }
+    tracks.forEach((track, contextIndex) => {
+      const row = this.createTrackRow(track, tracks, { ...playlist, type: 'playlist' }, artworkLookup, contextIndex);
+      const index = positions.get(track.id).pop();
+      row.dataset.playlistIndex = index;
+      row.querySelector('.playlist-track-check').checked = this.playlistSelection?.has(index) || false;
+      container.appendChild(row);
+    });
 
-    setTimeout(
-      () => this.safeApplyMarquee(),
-      50
-    );
+    setTimeout(() => this.safeApplyMarquee(), 50);
   }
 
-  openCreatePlaylistModal() {
-    this.showModal(
-      '새 플레이리스트',
-      `
-        <div class="modal-body-scroll">
-
-          <input
-            type="text"
-            id="pl-name-input"
-            class="form-input"
-            placeholder="이름 입력">
-
-        </div>
-      `,
-      async () => {
-        const name =
-          document
-            .getElementById(
-              'pl-name-input'
-            )
-            .value.trim();
-
-        if (!name) {
-          alert(
-            '이름을 입력해주세요.'
-          );
-
-          return;
-        }
-
-        if (
-          this.state.playlists.some(
-            p =>
-              p.name
-                .trim()
-                .toLowerCase() ===
-              name.toLowerCase()
-          )
-        ) {
-          alert(
-            '이미 같은 이름의 플레이리스트가 있습니다.\n다른 이름을 입력해주세요.'
-          );
-
-          return;
-        }
-
-        const playlist = {
-          id:
-            'pl_' +
-            Date.now(),
-
-          name,
-
-          description: '',
-
-          trackIds: [],
-
-          createdAt:
-            Date.now(),
-
-
-          coverData: ''
-        };
-
-        await this.storage.savePlaylist(
-          playlist
-        );
-
-        this.state.playlists.push(
-          playlist
-        );
-
-        this.renderLibrary(
-          document.getElementById(
-            'library-search-input'
-          ).value
-        );
-
-        document
-          .getElementById(
-            'modal-overlay'
-          )
-          .classList.remove(
-            'active'
-          );
-
+  openCreatePlaylistModal({ suggestion, drafts = [], onCreate } = {}) {
+    openNameDialog(this, {
+      type: '플레이리스트',
+      names: [...this.state.playlists, ...drafts].map(item => item.name),
+      suggestion,
+      save: async name => {
+        const playlist = { id: 'pl_' + Date.now(), name, description: '', trackIds: [], createdAt: Date.now(), coverData: '' };
+        if (onCreate) return onCreate(playlist);
+        await this.storage.savePlaylist(playlist);
+        this.state.playlists.push(playlist);
+        this.renderAll();
         this.updateSettingsUI();
       }
-    );
-  }
-
-  openAddToPlaylistModal(
-    track
-  ) {
-    let html =
-      this.state.playlists
-        .map(
-          playlist => `
-            <button
-              class="btn-secondary clickable"
-              style="
-                width:100%;
-                margin-bottom:8px;
-                text-align:left"
-              data-id="${playlist.id}">
-
-              ${escapeHtml(
-                playlist.name
-              )}
-
-            </button>
-          `
-        )
-        .join('');
-
-    if (!html) {
-      html =
-        '<p style="color:var(--text-secondary);text-align:center;">플레이리스트가 없습니다.</p>';
-    }
-
-    this.showModal(
-      '플레이리스트 선택',
-      `
-        <div class="modal-body-scroll playlist-order-scroll">
-
-          ${html}
-
-        </div>
-      `,
-      null
-    );
-
-    document
-      .querySelectorAll(
-        '#modal-body .btn-secondary'
-      )
-      .forEach(
-        button => {
-          button.onclick =
-            async () => {
-              const playlist =
-                this.getPlaylist(
-                  button.dataset.id
-                );
-
-              if (
-                playlist &&
-                !playlist.trackIds.includes(
-                  track.id
-                )
-              ) {
-                playlist.trackIds.push(
-                  track.id
-                );
-
-                await this.storage.savePlaylist(
-                  playlist
-                );
-              }
-
-              document
-                .getElementById(
-                  'modal-overlay'
-                )
-                .classList.remove(
-                  'active'
-                );
-            };
-        }
-      );
-
-    document
-      .getElementById(
-        'btn-modal-confirm'
-      )
-      .style.display =
-      'none';
+    });
   }
 
   openPlaylistMenu() {
-    const playlist =
-      this.getPlaylist(
-        this.state.activePlaylistId
-      );
-
+    const playlist = this.getPlaylist(this.state.activePlaylistId);
     if (!playlist) return;
-
-    document
-      .getElementById(
-        'pl-sheet-title'
-      )
-      .textContent =
-      playlist.name;
-
-    this.setCoverElement(
-      document.getElementById('pl-sheet-art'),
-      playlist.coverData || '',
-      'queue_music'
-    );
-
-    document
-      .getElementById(
-        'btn-pl-add-music'
-      )
-      .onclick =
-      () => {
-        this.closeSheet(
-          'playlist-sheet-overlay'
-        );
-
-        this.modalAddMusicToPlaylist(
-          playlist
-        );
-      };
-
-    document
-      .getElementById(
-        'btn-pl-edit-order'
-      )
-      .onclick =
-      () => {
-        this.closeSheet(
-          'playlist-sheet-overlay'
-        );
-
-        this.modalEditPlaylist(
-          playlist
-        );
-      };
-
-    document
-      .getElementById(
-        'btn-pl-edit-name'
-      )
-      .onclick =
-      () => {
-        this.closeSheet(
-          'playlist-sheet-overlay'
-        );
-
-        this.modalEditPlaylistName(
-          playlist
-        );
-      };
-
-    this.addPlaylistCoverButtonToMenu(
-      playlist
-    );
-
-    document
-      .getElementById(
-        'btn-pl-delete'
-      )
-      .onclick =
-      () => {
-        this.closeSheet(
-          'playlist-sheet-overlay'
-        );
-
-        this.modalDeletePlaylist(
-          playlist
-        );
-      };
-
-    document.getElementById('playlist-sheet-overlay').classList.add('active');
-    this.sendNativeMessage('overlay', { open: true, type: 'playlist-sheet' });
-
-    setTimeout(
-      () => this.safeApplyMarquee(),
-      50
-    );
-  }
-
-  modalAddMusicToPlaylist(
-    playlist
-  ) {
-    const existingTrackIds = new Set(playlist.trackIds);
-    const unadded =
-      this.state.tracks.filter(
-        track =>
-          !existingTrackIds.has(
-            track.id
-          )
-      );
-
-    const renderList =
-      tracks => {
-        if (!tracks.length) {
-          return `
-            <p
-              style="
-                color:var(--text-secondary);
-                text-align:center;
-                padding:20px 0">
-
-              곡이 없습니다.
-
-            </p>
-          `;
-        }
-
-        return tracks
-          .map(
-            track => `
-              <label
-                class="custom-checkbox-label">
-
-                <input
-                  type="checkbox"
-                  value="${track.id}"
-                  class="pl-add-checkbox">
-
-                <div
-                  class="truncate"
-                  style="flex:1">
-
-                  ${escapeHtml(
-                    track.title
-                  )}
-
-                </div>
-
-              </label>
-            `
-          )
-          .join('');
-      };
-
-    const bodyHtml = `
-      <div
-        class="modal-body-scroll"
-        style="max-height:350px">
-
-        <div class="library-search-wrapper">
-          <span class="material-symbols-rounded search-icon" aria-hidden="true">search</span>
-          <input type="text" id="pl-add-search" aria-label="추가할 곡 검색" placeholder="곡 검색" autocomplete="off">
-        </div>
-
-        <div id="pl-add-list-container">
-
-          ${renderList(
-            unadded
-          )}
-
-        </div>
-
-      </div>
-    `;
-
-    this.showModal(
-      '음악 추가',
-      bodyHtml,
-      async () => {
-        const selected =
-          Array.from(
-            document.querySelectorAll(
-              '.pl-add-checkbox:checked'
-            )
-          ).map(
-            cb => cb.value
-          );
-
-        if (selected.length) {
-          playlist.trackIds.push(
-            ...selected
-          );
-
-          await this.storage.savePlaylist(
-            playlist
-          );
-
-          this.openPlaylistDetail(
-            playlist
-          );
-        }
-
-        document
-          .getElementById(
-            'modal-overlay'
-          )
-          .classList.remove(
-            'active'
-          );
-      }
-    );
-
-    const searchInput =
-      document.getElementById(
-        'pl-add-search'
-      );
-
-    const listContainer =
-      document.getElementById(
-        'pl-add-list-container'
-      );
-
-    searchInput.addEventListener(
-      'input',
-      e => {
-        const q =
-          e.target.value
-            .toLowerCase();
-
-        const filtered =
-          unadded.filter(
-            track =>
-              track.title
-                .toLowerCase()
-                .includes(q) ||
-              track.artist
-                .toLowerCase()
-                .includes(q)
-          );
-
-        listContainer.innerHTML =
-          renderList(
-            filtered
-          );
-      }
-    );
-  }
-
-  modalEditPlaylist(
-    playlist
-  ) {
-    const tracksHtml = playlist.trackIds.map(id => {
-      const track = this.getTrackById(id);
-      if (!track) return '';
-      return `
-        <div class="drag-item playlist-drag-item" data-id="${track.id}">
-          <button type="button" class="btn-icon drag-handle clickable" aria-label="순서 변경"><span class="material-symbols-rounded">drag_handle</span></button>
-          <div class="track-main">
-            <div class="track-title-viewport"><div class="track-title marquee-content">${escapeHtml(track.title)}</div></div>
-            <div class="track-artist-viewport"><div class="track-artist marquee-content">${escapeHtml(track.artist)}</div></div>
-          </div>
-          <button class="btn-icon btn-remove-pl-track clickable" data-id="${track.id}" style="color:var(--danger-color);padding:4px" aria-label="곡 제거"><span class="material-symbols-rounded">remove_circle_outline</span></button>
-        </div>`;
-    }).join('');
-
-    this.showModal('플레이리스트 편집',
-      `<p class="editor-help-text">왼쪽 손잡이를 끌어 순서를 바꾸거나, 오른쪽 빼기 버튼으로 곡을 목록에서 빼세요.</p><div class="modal-body-scroll playlist-edit-scroll"><div id="drag-list">${tracksHtml || '<p>음악이 없습니다.</p>'}</div></div>`,
-      async () => {
-        const dragList = document.getElementById('drag-list');
-        if (dragList) {
-          playlist.trackIds = [...dragList.querySelectorAll('.playlist-drag-item')].map(el => el.dataset.id);
-          await this.storage.savePlaylist(playlist);
-          this.openPlaylistDetail(playlist);
-        }
-        document.getElementById('modal-overlay').classList.remove('active');
-      }
-    );
-
-    const list = document.getElementById('drag-list');
-    if (!list) return;
-    this.setupHandleReorder(list, '.playlist-drag-item');
-    list.querySelectorAll('.btn-remove-pl-track').forEach(button => {
-      button.onclick = e => { e.stopPropagation(); e.currentTarget.closest('.playlist-drag-item')?.remove(); };
-    });
-    setTimeout(() => this.safeApplyMarquee(), 30);
-  }
-
-  setupHandleReorder(list, itemSelector, onCommit = null) {
-    if (!list) return;
-    let active = null, pointerId = null, moved = false;
-
-    const finish = () => {
-      const wasMoved = moved;
-      if (active) active.classList.remove('dragging');
-      active = null;
-      pointerId = null;
-      moved = false;
-      if (wasMoved && typeof onCommit === 'function') onCommit();
+    document.getElementById('pl-sheet-title').textContent = playlist.name;
+    document.getElementById('pl-sheet-art').innerHTML = this.playlistCoverMarkup(playlist);
+    this.browse.pinAction('playlist', playlist.id, document.getElementById('btn-pl-queue'));
+    const actions = {
+      'btn-pl-queue': () => this.appendToQueue(this.getTracksForPlaylist(playlist)),
+      'btn-pl-add-music': () => this.openPlaylistWorkspace(playlist, 'add'),
+      'btn-pl-edit-order': () => this.openPlaylistWorkspace(playlist, 'edit'),
+      'btn-pl-edit-name': () => this.openPlaylistDetailsEditor(playlist),
+      'btn-pl-cover': () => this.openPlaylistCoverEditor(playlist),
+      'btn-pl-delete': () => this.confirmPlaylistDeletion(playlist)
     };
+    for (const [id, action] of Object.entries(actions)) {
+      document.getElementById(id).onclick = () => {
+        this.closeSheet('playlist-sheet-overlay');
+        action();
+      };
+    }
+    document.getElementById('playlist-sheet-overlay').classList.add('active');
+    this.safeApplyMarquee();
+  }
 
-    list.addEventListener('pointerdown', e => {
-      if (e.pointerType !== 'touch' && e.pointerType !== 'mouse') return;
-      const handle = e.target.closest('.drag-handle');
-      const item = handle?.closest(itemSelector);
-      if (!handle || !item) return;
-      active = item;
-      pointerId = e.pointerId;
-      moved = false;
-      active.classList.add('dragging');
-      try { list.setPointerCapture(pointerId); } catch (_) {}
-      e.preventDefault();
-      e.stopPropagation();
-    }, { passive:false });
-
-    list.addEventListener('pointermove', e => {
-      if (!active || e.pointerId !== pointerId) return;
-      const y = e.clientY;
-      const previous = active.previousElementSibling;
-      const next = active.nextElementSibling;
-
-      if (previous && previous.matches(itemSelector)) {
-        const rect = previous.getBoundingClientRect();
-        if (y < rect.top + rect.height / 2) {
-          list.insertBefore(active, previous);
-          moved = true;
-          e.preventDefault();
-          return;
-        }
+  openPlaylistWorkspace(playlist, mode) {
+    openCollectionWorkspace(this, {
+      mode,
+      title: mode === 'edit' ? '플레이리스트 편집' : '이 플레이리스트에 추가',
+      trackIds: playlist.trackIds,
+      allowRemove: true,
+      saveTracks: ids => this.savePlaylistTracks(playlist, ids),
+      afterSave: () => {
+        if (mode === 'edit') this.state.playlistSortMode = 'default';
+        if (this.state.activeView === 'playlist-detail' && this.state.activePlaylistId === playlist.id) {
+          this.refreshPlaylistTracks(playlist);
+        } else this.renderAll();
       }
-
-      if (next && next.matches(itemSelector)) {
-        const rect = next.getBoundingClientRect();
-        if (y > rect.top + rect.height / 2) {
-          list.insertBefore(next, active);
-          moved = true;
-          e.preventDefault();
-          return;
-        }
-      }
-    }, { passive:false });
-
-    list.addEventListener('pointerup', e => {
-      if (e.pointerId === pointerId) finish();
-    });
-    list.addEventListener('pointercancel', e => {
-      if (e.pointerId === pointerId) finish();
     });
   }
 
-  modalEditPlaylistName(
-    playlist
-  ) {
-    this.showModal(
-      '이름 및 세부 정보 수정',
-      `
-        <div
-          class="modal-body-scroll">
-
-          <input
-            type="text"
-            id="pl-edit-name"
-            class="form-input"
-            value="${escapeHtml(
-              playlist.name
-            )}"
-            placeholder="이름"
-            style="margin-bottom:12px">
-
-          <textarea
-            id="pl-edit-desc"
-            class="form-input"
-            placeholder="설명 (선택사항)">${escapeHtml(
-              playlist.description || ''
-            )}</textarea>
-
-        </div>
-      `,
-      async () => {
-        const newName =
-          document
-            .getElementById(
-              'pl-edit-name'
-            )
-            .value.trim();
-
-        const newDescription =
-          document
-            .getElementById(
-              'pl-edit-desc'
-            )
-            .value.trim();
-
-        if (!newName) {
-          alert(
-            '이름을 입력해주세요.'
-          );
-
-          return;
+  openPlaylistDetailsEditor(playlist) {
+    openCollectionDetails(this, {
+      name: playlist.name,
+      description: playlist.description,
+      drawCover: art => {
+        art.innerHTML = this.playlistCoverMarkup(playlist);
+      },
+      editCover: () => this.openPlaylistCoverEditor(playlist),
+      deleteLabel: '플레이리스트 삭제하기',
+      remove: () => this.confirmPlaylistDeletion(playlist),
+      save: async ({ name, description }) => {
+        if (this.state.playlists.some(p => p.id !== playlist.id && p.name.trim().toLowerCase() === name.toLowerCase())) {
+          throw new Error('이미 같은 이름의 플레이리스트가 있습니다.');
         }
-
-        if (
-          this.state.playlists.some(
-            p =>
-              p.id !== playlist.id &&
-              p.name
-                .trim()
-                .toLowerCase() ===
-              newName.toLowerCase()
-          )
-        ) {
-          alert(
-            '이미 같은 이름의 플레이리스트가 있습니다.\n다른 이름을 입력해주세요.'
-          );
-
-          return;
+        await this.storage.savePlaylist({ ...playlist, name, description });
+        Object.assign(playlist, { name, description });
+        if (this.state.playbackContext?.id === playlist.id) {
+          this.state.playbackContext.name = name;
+          this.updatePlayerUI(this.getCurrentTrack());
         }
-
-        playlist.name =
-          newName;
-
-        playlist.description =
-          newDescription;
-
-        await this.storage.savePlaylist(
-          playlist
-        );
-
-        this.openPlaylistDetail(
-          playlist
-        );
-
-        if (
-          this.state.playbackContext &&
-          this.state.playbackContext.id ===
-            playlist.id
-        ) {
-          this.state.playbackContext.name =
-            newName;
-
-          this.updatePlayerUI(
-            this.getCurrentTrack()
-          );
-        }
-
-        document
-          .getElementById(
-            'modal-overlay'
-          )
-          .classList.remove(
-            'active'
-          );
+        if (this.state.activeView === 'playlist-detail' && this.state.activePlaylistId === playlist.id) {
+          this.openPlaylistDetail(playlist, { rememberBack: false, restore: this.captureViewPosition() });
+        } else this.renderAll();
       }
-    );
+    });
   }
 
-  modalDeletePlaylist(
-    playlist
-  ) {
-    this.showModal(
-      '플레이리스트 삭제',
-      `
-        <div
-          class="modal-body-scroll">
+  confirmPlaylistDeletion(playlist) {
+    this.confirmDeletion('플레이리스트', `${playlist.name}을(를) 삭제하시겠어요?`, async () => {
+      await this.storage.deletePlaylist(playlist.id);
+      this.state.playlists = this.state.playlists.filter(item => item.id !== playlist.id);
+      this.updateTrackSaveButtons();
+      this.switchView('library');
+      this.updateSettingsUI();
+    });
+  }
 
-          <p
-            style="line-height:1.4">
-
-            '${escapeHtml(
-              playlist.name
-            )}'
-            플레이리스트를 삭제하시겠습니까?
-
-            <br><br>
-
-            <small
-              style="color:var(--text-secondary)">
-
-              플레이리스트 목록만 삭제되며,
-              보관함의 음악 파일 자체는
-              안전하게 유지됩니다.
-
-            </small>
-
-          </p>
-
-        </div>
-      `,
-      async () => {
-        await this.storage.deletePlaylist(
-          playlist.id
-        );
-
-        this.state.playlists =
-          this.state.playlists.filter(
-            p =>
-              p.id !==
-              playlist.id
-          );
-
-        this.switchView(
-          'library'
-        );
-
-        document
-          .getElementById(
-            'modal-overlay'
-          )
-          .classList.remove(
-            'active'
-          );
-
-        this.updateSettingsUI();
-      }
-    );
+  confirmDeletion(type, message, run) {
+    this.showActionConfirmation({
+      title: `${type} 삭제하기`,
+      message,
+      accept: '삭제',
+      pending: '삭제 중…',
+      failure: `${type} 삭제에 실패했습니다. 다시 시도해 주세요.`,
+      run
+    });
   }
 
   getArtistTracksOrdered(artistName) {
@@ -6653,61 +5399,53 @@ class App {
     const byId = new Map(all.map(track => [track.id, track]));
     const ordered = saved.map(id => byId.get(id)).filter(Boolean);
     const used = new Set(ordered.map(track => track.id));
-    all.forEach(track => { if (!used.has(track.id)) ordered.push(track); });
+    all.forEach(track => {
+      if (!used.has(track.id)) ordered.push(track);
+    });
     return ordered;
   }
 
   openArtistDetail(artistName, { rememberBack = true, restore } = {}) {
     if (rememberBack) this.rememberDetailBackView('artist-detail', artistName);
     this.state.artistDetailId = artistName;
-    document.getElementById('artist-detail-title').textContent = artistName;
+    document.getElementById('artist-detail-title').textContent = this.artistDisplayName(artistName);
+    const description = document.getElementById('artist-detail-description');
+    description.textContent = this.artistDetails.get(artistName)?.description || '';
+    description.hidden = !description.textContent;
 
     this.state.artistSortMode = restore?.sortMode || 'default';
 
     this.renderArtistTracks(artistName);
 
     const artistCovers = this.getStoredLocalObject('auraArtistCovers');
-    this.setCoverElement(
-      document.getElementById('artist-detail-image'),
-      artistCovers[artistName] || '',
-      'person'
-    );
+    this.setCoverElement(document.getElementById('artist-detail-image'), artistCovers[artistName] || '', 'person');
 
     this.switchView('artist-detail', { restore });
 
     document.getElementById('btn-play-artist').onclick = () => {
       const currentTracks = this.getVisibleArtistTracks(artistName);
-      const isCurrentArtist = this.state.currentTrackId
-        && this.state.playbackContext?.type === 'artist'
-        && String(this.state.playbackContext.id) === `artist:${artistName}`;
+      const isCurrentArtist =
+        this.state.currentTrackId &&
+        this.state.playbackContext?.type === 'artist' &&
+        String(this.state.playbackContext.id) === `artist:${artistName}`;
       if (isCurrentArtist) {
         this.player.togglePlay();
         return;
       }
-      if (currentTracks.length) this.playTrack(currentTracks[0], currentTracks, 0, { type: 'artist', id: `artist:${artistName}`, name: artistName });
+      if (currentTracks.length)
+        this.playTrack(currentTracks[0], currentTracks, 0, { type: 'artist', id: `artist:${artistName}`, name: artistName });
     };
     document.getElementById('btn-shuffle-artist').onclick = () => {
       const currentTracks = this.getVisibleArtistTracks(artistName);
-      if (currentTracks.length) {
-        const shuffled = [...currentTracks].sort(() => Math.random() - 0.5);
-        this.playTrack(shuffled[0], shuffled, 0, { type: 'artist', id: `artist:${artistName}`, name: artistName });
-      }
+      this.playShuffled(currentTracks, { type: 'artist', id: `artist:${artistName}`, name: artistName });
     };
-    document.getElementById('btn-artist-more').onclick = () => this.openArtistMenu(artistName, this.getArtistTracksOrdered(artistName));
+    document.getElementById('btn-artist-more').onclick = () => this.openArtistMenu(artistName);
     this.updatePlaylistPlayButton();
     setTimeout(() => this.safeApplyMarquee(), 30);
   }
 
   getVisibleArtistTracks(artistName) {
-    let tracks = this.getArtistTracksOrdered(artistName);
-    if (this.state.artistSortMode === 'title_asc') {
-      tracks.sort((a, b) => a.title.localeCompare(b.title, 'ko', { sensitivity: 'base' }));
-    } else if (this.state.artistSortMode === 'addedAt_desc') {
-      tracks.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
-    } else if (this.state.artistSortMode === 'recent_desc') {
-      tracks.sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0));
-    }
-    return tracks;
+    return this.sortedCollectionTracks(this.getArtistTracksOrdered(artistName), this.state.artistSortMode);
   }
 
   renderArtistTracks(artistName) {
@@ -6716,299 +5454,311 @@ class App {
     const artworkLookup = this.buildArtworkLookup();
     document.getElementById('artist-detail-sub').textContent = `${tracks.length}곡 • ${formatTotalTime(tracks)}`;
     container.innerHTML = tracks.length ? '' : '<div class="empty-state"><p>검색 결과가 없습니다.</p></div>';
-    tracks.forEach(track => container.appendChild(this.createTrackRow(track, tracks, false, { type: 'artist', id: `artist:${artistName}`, name: artistName }, artworkLookup)));
+    tracks.forEach((track, i) =>
+      container.appendChild(
+        this.createTrackRow(track, tracks, { type: 'artist', id: `artist:${artistName}`, name: artistName }, artworkLookup, i)
+      )
+    );
     setTimeout(() => this.safeApplyMarquee(), 30);
   }
 
-  openArtistSortSheet() {
-    const container = document.getElementById('artist-sort-menu-items');
-    this.renderSortOptions(container, this.artistSortOptions, this.state.artistSortMode, value => {
-      this.state.artistSortMode = value;
-      document.getElementById('artist-sort-sheet-overlay').classList.remove('active');
-      this.renderArtistTracks(this.state.artistDetailId);
-    });
-    document.getElementById('artist-sort-sheet-overlay').classList.add('active');
+  artistDisplayName(key) {
+    return this.artistDetails?.get(key)?.name || key;
   }
 
-  openArtistMenu(artistName, tracks) {
+  openArtistDetailsEditor(key) {
+    openCollectionDetails(this, {
+      name: this.artistDisplayName(key),
+      description: this.artistDetails.get(key)?.description,
+      drawCover: art => this.setCoverElement(art, this.getStoredLocalObject('auraArtistCovers')[key], 'person'),
+      editCover: () => this.openArtistCoverEditor(key),
+      save: async data => {
+        await this.storage.saveStateKey('artistDetails:' + key, data);
+        this.artistDetails.set(key, data);
+        this.renderAll();
+        if (this.state.activeView === 'artist-detail' && this.state.artistDetailId === key) {
+          this.openArtistDetail(key, { rememberBack: false, restore: this.captureViewPosition() });
+        }
+        const track = this.getCurrentTrack();
+        if (track) this.updatePlayerUI(track);
+      }
+    });
+  }
+
+  openArtistMenu(artistName) {
     const overlay = document.getElementById('artist-sheet-overlay');
     if (!overlay) return;
 
-    document.getElementById('artist-sheet-title').textContent = artistName;
+    document.getElementById('artist-sheet-title').textContent = this.artistDisplayName(artistName);
     const artistCovers = this.getStoredLocalObject('auraArtistCovers');
-    this.setCoverElement(
-      document.getElementById('artist-sheet-art'),
-      artistCovers[artistName] || '',
-      'person'
-    );
+    this.setCoverElement(document.getElementById('artist-sheet-art'), artistCovers[artistName] || '', 'person');
 
     const list = overlay.querySelector('.sheet-menu-list');
     list.innerHTML = `
       <div class="sheet-menu-item clickable" id="btn-artist-playlist-edit">
-        <span class="material-symbols-rounded">format_list_numbered</span><span>순서 편집하기</span>
+        <svg class="action-glyph" aria-hidden="true"><use href="#icon-reorder"/></svg><span>아티스트 순서 편집</span>
       </div>
+      <button class="sheet-menu-item clickable" id="btn-artist-details"><svg class="action-glyph" aria-hidden="true"><use href="#icon-edit"/></svg><span>이름 및 세부 정보</span></button>
       <div class="sheet-menu-item clickable" id="btn-artist-cover-edit">
-        <span class="material-symbols-rounded">image</span><span>커버 변경하기</span>
+        <svg class="action-glyph" aria-hidden="true"><use href="#icon-cover"/></svg><span>커버 이미지 변경</span>
       </div>
     `;
+    this.browse.membershipAction('artist', artistName, list.firstElementChild);
     document.getElementById('btn-artist-playlist-edit').onclick = () => {
       overlay.classList.remove('active');
-      this.openArtistTrackEditor(artistName, tracks);
+      this.openArtistTrackEditor(artistName);
+    };
+    document.getElementById('btn-artist-details').onclick = () => {
+      this.closeSheet('artist-sheet-overlay');
+      this.openArtistDetailsEditor(artistName);
     };
     document.getElementById('btn-artist-cover-edit').onclick = () => {
       overlay.classList.remove('active');
       this.openArtistCoverEditor(artistName);
     };
-    if (this.state.activeView === 'artist-detail' && this.state.artistDetailId === artistName) {
-      const sort = document.createElement('div');
-      sort.className = 'sheet-menu-item clickable';
-      sort.innerHTML = '<span class="material-symbols-rounded" aria-hidden="true">sort</span><span>곡 표시 순서</span>';
-      sort.onclick = () => {
-        overlay.classList.remove('active');
-        this.openArtistSortSheet();
-      };
-      list.appendChild(sort);
-    }
+    const sort = document.createElement('button');
+    sort.type = 'button';
+    sort.className = 'sheet-menu-item clickable';
+    sort.innerHTML =
+      '<svg class="action-glyph" aria-hidden="true"><use href="#icon-sort"/></svg><span>아티스트 순서 정렬 기준</span>';
+    sort.onclick = () => {
+      overlay.classList.remove('active');
+      if (this.state.activeView !== 'artist-detail' || this.state.artistDetailId !== artistName)
+        this.openArtistDetail(artistName);
+      this.openSortSheet('artist');
+    };
+    list.appendChild(sort);
 
     overlay.classList.add('active');
     this.sendNativeMessage('overlay', { open: true, type: 'artist-sheet' });
     setTimeout(() => this.safeApplyMarquee(), 30);
   }
 
-  openArtistTrackEditor(artistName, tracks) {
-    const html = tracks.map(track => `
-      <div class="drag-item artist-drag-item" data-id="${track.id}">
-        <button type="button" class="btn-icon drag-handle clickable" aria-label="순서 변경"><span class="material-symbols-rounded">drag_handle</span></button>
-        <div class="track-main">
-          <div class="track-title-viewport"><div class="track-title marquee-content">${escapeHtml(track.title)}</div></div>
-          <div class="track-artist-viewport"><div class="track-artist marquee-content">${escapeHtml(track.artist)}</div></div>
-        </div>
-      </div>`).join('');
-
-    this.showModal(
-      '아티스트 곡 순서 편집',
-      `<p class="editor-help-text">왼쪽의 = 버튼을 누른 상태로 위아래로 움직여 곡 순서를 변경하세요.</p><div class="modal-body-scroll artist-edit-scroll"><div id="artist-drag-list">${html || '<p>음악이 없습니다.</p>'}</div></div>`,
-      async () => {
-        const list = document.getElementById('artist-drag-list');
-        if (list) {
-          const order = [...list.querySelectorAll('.artist-drag-item')].map(el => el.dataset.id);
-          const orders = JSON.parse(localStorage.getItem('auraArtistTrackOrder') || '{}');
-          orders[artistName] = order;
-          localStorage.setItem('auraArtistTrackOrder', JSON.stringify(orders));
-        }
-        document.getElementById('modal-overlay').classList.remove('active');
-        this.openArtistDetail(artistName);
-        this.renderLibrary(document.getElementById('library-search-input')?.value || '');
-      }
-    );
-
-    const list = document.getElementById('artist-drag-list');
-    if (!list) return;
-    this.setupHandleReorder(list, '.artist-drag-item');
-    setTimeout(() => this.safeApplyMarquee(), 30);
-  }
-
-  openArtistCoverEditor(artistName) {
-    const covers = this.getStoredLocalObject('auraArtistCovers');
-    this.openCoverEditor({
-      title: '아티스트 커버 변경', inputId: 'artist-cover-file', previewId: 'artist-cover-preview',
-      icon: 'person', cropShape: 'circle', currentData: covers[artistName] || '', sourceKey: `artist:${artistName}`,
-      largeArtwork: true,
-      onSave: async ({ cropData }) => {
-        if (!cropData) { alert('이미지를 선택하거나 기존 사진을 조절해주세요.'); throw new Error('커버 이미지가 없습니다.'); }
-        const current = this.getStoredLocalObject('auraArtistCovers');
-        current[artistName] = cropData;
-        localStorage.setItem('auraArtistCovers', JSON.stringify(current));
+  openArtistTrackEditor(artistName) {
+    const tracks = this.getArtistTracksOrdered(artistName);
+    openCollectionWorkspace(this, {
+      mode: 'edit',
+      title: '아티스트 곡 순서 편집',
+      trackIds: tracks.map(track => track.id),
+      saveTracks: ids => {
+        const orders = { ...this.getStoredLocalObject('auraArtistTrackOrder'), [artistName]: ids };
+        localStorage.setItem('auraArtistTrackOrder', JSON.stringify(orders));
       },
-      afterSave: async () => {
-        this.openArtistDetail(artistName, { rememberBack: false, restore: this.captureViewPosition() });
+      afterSave: () => {
+        if (this.state.activeView === 'artist-detail' && this.state.artistDetailId === artistName) {
+          this.state.artistSortMode = 'default';
+          this.renderArtistTracks(artistName);
+        }
         this.renderLibrary(document.getElementById('library-search-input')?.value || '');
       }
     });
   }
 
+  openArtistCoverEditor(artistName) {
+    const customCover = this.getStoredLocalObject('auraArtistCovers')[artistName];
+    this.openCollectionCoverEditor({
+      title: '아티스트 커버 편집',
+      renderPreview: preview => this.setCoverElement(preview, customCover, 'person'),
+      hasCustomCover: Boolean(customCover),
+      sourceKey: `artist:${artistName}`,
+      largeArtwork: true,
+      onChange: data => {
+        const covers = { ...this.getStoredLocalObject('auraArtistCovers'), [artistName]: data };
+        if (!data) delete covers[artistName];
+        localStorage.setItem('auraArtistCovers', JSON.stringify(covers));
+      },
+      afterChange: () => {
+        if (this.state.activeView === 'artist-detail' && this.state.artistDetailId === artistName) {
+          this.openArtistDetail(artistName, { rememberBack: false, restore: this.captureViewPosition() });
+        } else this.renderAll();
+      }
+    });
+  }
+
   async toggleRepeat() {
-    const modes = [
-      'off',
-      'all',
-      'one'
-    ];
+    const modes = ['off', 'all', 'one'];
 
-    this.state.repeatMode =
-      modes[
-        (
-          modes.indexOf(
-            this.state.repeatMode
-          ) + 1
-        ) %
-        modes.length
-      ];
+    this.state.repeatMode = modes[(modes.indexOf(this.state.repeatMode) + 1) % modes.length];
 
-    await this.storage.saveStateKey(
-      'repeatMode',
-      this.state.repeatMode
-    );
+    await this.storage.saveStateKey('repeatMode', this.state.repeatMode);
 
     this.sendNativeMessage('repeat', { mode: this.state.repeatMode });
 
-    const button =
-      document.getElementById(
-        'btn-repeat'
-      );
-
-    button.classList.toggle(
-      'active',
-      this.state.repeatMode !== 'off'
-    );
-    button.dataset.repeatMode = this.state.repeatMode;
-    button.setAttribute(
-      'aria-label',
-      this.state.repeatMode === 'off'
-        ? '반복 꺼짐'
-        : this.state.repeatMode === 'all'
-          ? '전체 반복'
-          : '한 곡 반복'
-    );
-    button.title =
-      this.state.repeatMode === 'off'
-        ? '반복 꺼짐'
-        : this.state.repeatMode === 'all'
-          ? '전체 반복: 재생 목록이 끝나면 처음부터 다시 재생'
-          : '한 곡 반복: 현재 곡을 끝없이 반복';
-    button
-      .querySelector('span')
-      .textContent = this.state.repeatMode === 'one' ? 'repeat_one' : 'repeat';
+    this.updatePlaybackModes();
   }
 
   async toggleShuffle() {
-    this.state.isShuffle =
-      !this.state.isShuffle;
+    const enabled = !this.state.isShuffle;
+    const queue = this.state.queue;
+    const split = this.state.queueIndex + 1;
+    if (enabled) {
+      this.shuffleSource = queue.map(track => track.id);
+      const positions = queue.map((_, i) => i);
+      const tail = positions.slice(split);
+      this.shuffleTracks(tail);
+      this.shufflePositions = positions.slice(0, split).concat(tail);
+      this.state.queue = this.shufflePositions.map(i => queue[i]);
+    } else {
+      // Preserve playback history and the current occurrence. Restore only the remaining slots.
+      const upcoming = [];
+      const positions = this.shufflePositions ?? restoreShuffleOrder(queue, this.shuffleSource).shufflePositions;
+      for (let i = split; i < queue.length; i++) upcoming[positions[i]] = queue[i];
+      this.state.queue = queue.slice(0, split).concat(upcoming.filter(Boolean));
+      this.shuffleSource = null;
+      this.shufflePositions = null;
+    }
+    this.state.isShuffle = enabled;
+    this.syncNativeQueue();
+    this.updatePlaybackModes();
+    this.refreshQueueIfOpen();
+    await this.storage.saveStateEntries(this.queueStateEntries());
+  }
 
-    await this.storage.saveStateKey(
-      'isShuffle',
-      this.state.isShuffle
-    );
+  shuffleTracks(tracks) {
+    for (let i = tracks.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
+    }
+  }
 
-    this.sendNativeMessage('shuffle', { enabled: this.state.isShuffle });
+  playShuffled(tracks, context) {
+    if (!tracks.length) return;
+    const index = Math.floor(Math.random() * tracks.length);
+    return this.playTrack(tracks[index], tracks, index, context, true);
+  }
 
-    document
-      .getElementById(
-        'btn-shuffle'
-      )
-      .classList.toggle(
-        'active',
-        this.state.isShuffle
-      );
+  updatePlaybackModes() {
+    const { repeatMode, isShuffle } = this.state;
+    const label = { off: '반복 꺼짐', all: '전체 반복', one: '한 곡 반복하기' }[repeatMode];
+    for (const id of ['btn-repeat', 'queue-repeat']) {
+      const button = document.getElementById(id);
+      button.classList.toggle('active', repeatMode !== 'off');
+      button.dataset.repeatMode = repeatMode;
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.querySelector('use').setAttribute('href', repeatMode === 'one' ? '#icon-repeat-one' : '#icon-repeat');
+    }
+    document.querySelector('#queue-repeat span').textContent = repeatMode === 'one' ? label : '반복';
+    for (const id of ['btn-shuffle', 'queue-shuffle']) {
+      const button = document.getElementById(id);
+      button.classList.toggle('active', isShuffle);
+      button.setAttribute('aria-pressed', String(isShuffle));
+    }
   }
 
   updateSettingsUI() {
-    document
-      .getElementById(
-        'setting-storage-info'
-      )
-      .textContent =
+    document.getElementById('setting-storage-info').textContent =
       `음악 ${this.state.tracks.length}곡, 플레이리스트 ${this.state.playlists.length}개`;
   }
 
   resetAppData() {
-    this.showModal(
-      '모든 데이터 초기화',
-      `
-        <div class="reset-confirmation">
-          <span class="material-symbols-rounded" aria-hidden="true">warning</span>
-          <p>기기에 저장된 음악, 플레이리스트, 커버와 설정을 모두 삭제합니다.</p>
-          <small>삭제한 데이터는 복구할 수 없습니다.</small>
-        </div>
-      `,
-      async () => {
-        const confirmButton = document.getElementById('btn-modal-confirm');
-        confirmButton.disabled = true;
-        confirmButton.textContent = '초기화 중…';
+    this.showActionConfirmation({
+      title: '데이터 초기화하기',
+      message:
+        'AuraSound에 저장된 음악, 플레이리스트, 커버, 재생 기록과 설정을 모두 삭제하시겠어요? 삭제한 데이터는 복구할 수 없습니다.',
+      accept: '초기화',
+      pending: '초기화 중…',
+      failure: '초기화 중 오류가 발생했습니다. 다시 시도해 주세요.',
+      run: async () => {
+        this.player.reset();
 
-        try {
-          if (this.browserAudio) this.player.setSrc('');
-          this.player.stopTimeUpdates();
-          this.player.currentTrackId = null;
-          this.player.currentTime = 0;
-          this.player.duration = 0;
-          this.player.lastStateAt = 0;
-          this.player.lastStatePosition = 0;
-          this.player.paused = true;
-          this.player.clockRunning = false;
-          this.player.src = '';
+        await this.storage.clearAll();
+        NativeMusicStorage.clearFiles();
+        localStorage.clear();
+        localStorage.setItem('theme', 'dark');
 
-          await this.storage.clearAll();
-          NativeMusicStorage.clearFiles();
-          localStorage.clear();
-          localStorage.setItem('theme', 'dark');
-
-          this.sendNativeMessage('overlay', { open: false, type: 'modal' });
-          this.sendNativeMessage('resetPlayback');
-          window.location.reload();
-        } catch (error) {
-          console.error('[AuraSound Reset]', error);
-          confirmButton.disabled = false;
-          confirmButton.textContent = '다시 시도';
-          alert('초기화 중 오류가 발생했습니다. 다시 시도해 주세요.');
-        }
+        this.sendNativeMessage('resetPlayback');
+        window.location.reload();
       }
-    );
+    });
   }
 
-  showModal(
-    title,
-    bodyHTML,
-    onConfirm
-  ) {
-    document
-      .getElementById(
-        'modal-title'
-      )
-      .textContent =
-      title;
+  showActionConfirmation({ title, message, accept, pending, failure, run }) {
+    const dialog = document.getElementById('action-confirmation');
+    if (dialog.open) return;
+    const cancel = dialog.querySelector('[data-confirm=cancel]');
+    const confirm = dialog.querySelector('[data-confirm=accept]');
+    const error = dialog.querySelector('[role=alert]');
+    dialog.querySelector('h2').textContent = title;
+    dialog.querySelector('#confirmation-message').textContent = message;
+    error.textContent = '';
+    confirm.textContent = accept;
+    cancel.disabled = confirm.disabled = false;
 
-    document
-      .getElementById(
-        'modal-body'
-      )
-      .innerHTML =
-      bodyHTML;
+    const lifetime = new AbortController();
+    const options = { signal: lifetime.signal };
+    let pendingAction = false;
+    const dismiss = async () => {
+      if (pendingAction || dialog.classList.contains('leaving')) return;
+      dialog.classList.add('leaving');
+      await Promise.allSettled(dialog.getAnimations({ subtree: true }).map(animation => animation.finished));
+      lifetime.abort();
+      dialog.close();
+      dialog.classList.remove('leaving');
+      this.dismissConfirmation = null;
+    };
+    this.dismissConfirmation = dismiss;
+    dialog.addEventListener(
+      'cancel',
+      event => {
+        event.preventDefault();
+        dismiss();
+      },
+      options
+    );
+    dialog.addEventListener(
+      'click',
+      event => {
+        if (event.target === dialog || event.target === cancel) dismiss();
+      },
+      options
+    );
+    confirm.addEventListener(
+      'click',
+      async () => {
+        if (pendingAction || dialog.classList.contains('leaving')) return;
+        pendingAction = cancel.disabled = confirm.disabled = true;
+        confirm.textContent = pending;
+        error.textContent = '';
+        try {
+          await run();
+        } catch (cause) {
+          console.error(title, cause);
+          error.textContent = failure;
+          confirm.textContent = '다시 시도';
+          cancel.disabled = confirm.disabled = false;
+          return;
+        } finally {
+          pendingAction = false;
+        }
+        dismiss();
+      },
+      options
+    );
+    dialog.showModal();
+    dialog.scrollTop = 0;
+  }
 
-    const cancelButton = document.getElementById('btn-modal-cancel');
-    if (cancelButton) {
-      cancelButton.textContent = '취소';
-      cancelButton.classList.remove('has-leading-icon');
-    }
+  closeMusicImport() {
+    if (this.musicImportInProgress) return;
+    document.getElementById('btn-modal-confirm').onclick = null;
+    document.getElementById('modal-body').replaceChildren();
+    document.getElementById('modal-overlay').classList.remove('active');
+    this.sendNativeMessage('overlay', { open: false, type: 'modal' });
+  }
 
-    const button =
-      document.getElementById(
-        'btn-modal-confirm'
-      );
-    button.textContent = '확인';
-    button.disabled = false;
-    button.onclick = null;
-
-    if (onConfirm) {
-      button.style.display =
-        'block';
-
-      button.onclick =
-        onConfirm;
-    } else {
-      button.style.display =
-        'none';
-    }
-
+  showMusicImport(bodyHTML, saveSelection) {
+    document.getElementById('modal-body').innerHTML = bodyHTML;
+    const confirm = document.getElementById('btn-modal-confirm');
+    confirm.textContent = '확인';
+    confirm.disabled = false;
+    confirm.onclick = saveSelection;
     document.getElementById('modal-overlay').classList.add('active');
     this.sendNativeMessage('overlay', { open: true, type: 'modal' });
   }
 
   closeSheet(id) {
-    document
-      .getElementById(id)
-      .classList.remove(
-        'active'
-      );
+    document.getElementById(id).classList.remove('active');
   }
 
   refreshQueueIfOpen() {
@@ -7019,232 +5769,33 @@ class App {
   }
 
   renderQueueSheet() {
-    const container =
-      document.getElementById(
-        'queue-list-container'
-      );
-
-    container.innerHTML = '';
-    container._queueSnapshot = this.state.queue.slice();
-
-    this.state.queue.forEach(
-      (track, index) => {
-        const row =
-          document.createElement(
-            'div'
-          );
-
-        row.className =
-          `drag-item queue-drag-item ${
-            index ===
-            this.state.queueIndex
-              ? 'playing'
-              : ''
-          }`;
-
-        row.dataset.queueKey = index;
-
-        const titleStyle =
-          index ===
-          this.state.queueIndex
-            ? 'color:var(--accent-cyan);font-weight:600;'
-            : '';
-
-        row.innerHTML = `
-          <button type="button" class="btn-icon drag-handle clickable" aria-label="순서 변경"><span class="material-symbols-rounded">drag_handle</span></button>
-
-          <div
-            style="
-              flex:1;
-              overflow:hidden"
-            class="clickable queue-track-main">
-
-            <div
-              class="track-title-viewport" style="${titleStyle}"><span class="marquee-content">
-
-              ${escapeHtml(track.title)}
-            </span></div>
-
-            <div
-              style="
-                font-size:.8rem;
-                color:var(--text-secondary)"
-              class="track-artist-viewport"><span class="marquee-content">
-              ${escapeHtml(track.artist)}
-            </span></div>
-
-          </div>
-
-          <button
-            class="btn-icon btn-remove-q-track clickable"
-            data-index="${index}"
-            style="
-              color:var(--text-muted);
-              padding:4px">
-
-            <span
-              class="material-symbols-rounded">
-              close
-            </span>
-
-          </button>
-        `;
-
-        row
-          .querySelector(
-            '.queue-track-main'
-          )
-          .onclick =
-          () =>
-            this.playTrack(
-              this.state.queue[
-                index
-              ],
-              this.state.queue,
-              index,
-              this.state.playbackContext
-            );
-
-        container.appendChild(
-          row
-        );
-      }
-    );
-
-    document
-      .querySelectorAll(
-        '.btn-remove-q-track'
-      )
-      .forEach(button => {
-        button.onclick =
-          async e => {
-            e.stopPropagation();
-
-            const index =
-              parseInt(
-                e.currentTarget.dataset.index
-              );
-
-            this.state.queue.splice(
-              index,
-              1
-            );
-
-            if (
-              index <
-              this.state.queueIndex
-            ) {
-              this.state.queueIndex--;
-            } else if (
-              index ===
-              this.state.queueIndex
-            ) {
-              if (
-                this.state.queue.length
-              ) {
-                this.state.queueIndex = index - 1;
-                this.playNext(true);
-              } else {
-                this.player.audio.pause();
-
-                this.state.currentTrackId =
-                  null;
-                this.state.currentPlaybackPosition = 0;
-                void this.storage.saveStateKey('lastPlaybackPosition', 0);
-
-                document
-                  .getElementById(
-                    'mini-player'
-                  )
-                  .classList.add(
-                    'hidden'
-                  );
-                this.closeFullPlayer();
-              }
-            }
-
-            await this.storage.saveStateKey(
-              'queue',
-              this.state.queue
-            );
-
-            await this.storage.saveStateKey(
-              'queueIndex',
-              this.state.queueIndex
-            );
-            this.syncNativeQueue();
-
-            this.renderQueueSheet();
-          };
-      });
+    this.queueSheet?.render();
   }
 
-  setupQueueDragAndDrop() {
-    const list = document.getElementById('queue-list-container');
-    if (!list) return;
-
-    this.setupHandleReorder(list, '.queue-drag-item', async () => {
-      const snapshot = list._queueSnapshot || this.state.queue.slice();
-      const items = [...list.querySelectorAll('.queue-drag-item')];
-      if (!items.length) return;
-
-      const currentSnapshotIndex = this.state.queueIndex;
-      const newQueue = items
-        .map(item => snapshot[Number(item.dataset.queueKey)])
-        .filter(Boolean);
-
-      this.state.queue = newQueue;
-      const newIndex = currentSnapshotIndex >= 0
-        ? items.findIndex(item => Number(item.dataset.queueKey) === currentSnapshotIndex)
-        : -1;
-      if (newIndex >= 0) this.state.queueIndex = newIndex;
-
-      await this.storage.saveStateKey('queue', this.state.queue);
-      await this.storage.saveStateKey('queueIndex', this.state.queueIndex);
-      this.syncNativeQueue();
-      this.renderQueueSheet();
-    });
+  updateTrackSaveButtons(trackId = this.state.currentTrackId) {
+    const saved = trackId != null && this.state.playlists.some(playlist => playlist.trackIds.includes(trackId));
+    for (const button of document.querySelectorAll('.save-track')) {
+      button.setAttribute('aria-pressed', String(saved));
+      button.setAttribute('aria-label', saved ? '플레이리스트 저장 위치 변경' : '플레이리스트에 추가');
+      button.querySelector('use').setAttribute('href', saved ? '#icon-saved' : '#icon-add-circle');
+    }
   }
 
   updatePlayerUI(track) {
     if (!track) return;
+    this.updateTrackSaveButtons(track.id);
 
-    document
-      .getElementById(
-        'mini-player'
-      )
-      .classList.remove(
-        'hidden'
-      );
+    document.getElementById('mini-player').classList.remove('hidden');
 
-    document
-      .getElementById(
-        'mini-title'
-      )
-      .textContent =
-      track.title;
+    document.getElementById('mini-title').textContent = track.title;
 
-    document
-      .getElementById(
-        'mini-artist'
-      )
-      .textContent =
-      track.artist;
+    document.getElementById('mini-artist').textContent = track.artist;
     document.getElementById('mini-inline-artist').textContent = track.artist;
+    this.outputs?.track(track);
 
-    document
-      .getElementById(
-        'full-title'
-      )
-      .textContent =
-      track.title;
+    document.getElementById('full-title').textContent = track.title;
 
-    document
-      .getElementById(
-        'full-artist'
-      )
-      .textContent =
-      track.artist;
+    document.getElementById('full-artist').textContent = track.artist;
 
     const duration = Number(track.duration) || this.player.duration || 0;
     const position = Math.max(0, this.state.currentPlaybackPosition || this.player.currentTime || 0);
@@ -7254,27 +5805,28 @@ class App {
       seekBar.value = progress;
       seekBar.style.setProperty('--seek-progress', `${progress}%`);
     }
+    document.getElementById('time-current').textContent = formatTime(position);
+    document.getElementById('time-duration').textContent = formatTime(duration);
     const miniProgress = String(progress / 100);
     document.getElementById('mini-progress-fill')?.style.setProperty('--mini-progress', miniProgress);
 
     const artwork = this.getTrackArtworkData(track, null, this.state.playbackContext);
-    this.setCoverElement(
-      document.querySelector(
-        '.mini-album-art'
-      ),
-      artwork,
-      'music_note'
-    );
+    this.setCoverElement(document.querySelector('.mini-album-art'), artwork, 'music_note');
 
     this.updateMiniPlayerColor(artwork);
 
-    this.setCoverElement(
-      document.querySelector(
-        '.full-album-art'
-      ),
-      artwork,
-      'music_note'
-    );
+    this.setCoverElement(document.querySelector('.full-album-art'), artwork, 'music_note');
+
+    const card = document.getElementById('full-artist-card');
+    card.hidden = !track.artist;
+    if (track.artist) {
+      card.querySelector('.artist-card-name').textContent = this.artistDisplayName(track.artist);
+      this.setCoverElement(
+        card.querySelector('.artist-card-art'),
+        this.getStoredLocalObject('auraArtistCovers')[track.artist] || artwork,
+        'person'
+      );
+    }
 
     const headingEl = document.getElementById('full-player-heading');
     if (headingEl) {
@@ -7283,244 +5835,108 @@ class App {
         playlist: '플레이리스트에서 재생',
         artist: '아티스트에서 재생',
         album: '앨범에서 재생',
-        library: '보관함에서 재생',
-        folder: '폴더에서 재생'
+        search: '검색에서 재생',
+        library: '보관함에서 재생'
       };
-      const contextName = context.type === 'library' ? track.title : (context.name || track.title);
+      const contextName =
+        context.type === 'artist'
+          ? this.artistDisplayName(String(context.id || '').replace(/^artist:/, '') || context.name)
+          : context.type === 'library' || context.type === 'search'
+            ? track.title
+            : context.name || track.title;
       headingEl.innerHTML = `${labels[context.type] || labels.library}<br><span>${escapeHtml(contextName)}</span>`;
     }
 
-    document
-      .getElementById(
-        'btn-shuffle'
-      )
-      .classList.toggle(
-        'active',
-        this.state.isShuffle
-      );
-
-    const repeatBtn =
-      document.getElementById(
-        'btn-repeat'
-      );
-
-    repeatBtn.classList.toggle('active', this.state.repeatMode !== 'off');
-    repeatBtn.dataset.repeatMode = this.state.repeatMode;
-    repeatBtn.setAttribute('aria-label', this.state.repeatMode === 'off' ? '반복 꺼짐' : this.state.repeatMode === 'all' ? '전체 반복' : '한 곡 반복');
-    repeatBtn.title = this.state.repeatMode === 'off' ? '반복 꺼짐' : this.state.repeatMode === 'all' ? '전체 반복: 재생 목록 전체를 반복' : '한 곡 반복: 현재 곡만 반복';
-    repeatBtn.querySelector('span').textContent = this.state.repeatMode === 'one' ? 'repeat_one' : 'repeat';
-
+    this.updatePlaybackModes();
     this.updateActiveTrackHighlights();
     this.updatePlaylistPlayButton();
 
-    setTimeout(
-      () => this.safeApplyMarquee(),
-      50
-    );
+    setTimeout(() => this.safeApplyMarquee(), 50);
+  }
+
+  updateMediaPosition(position, duration) {
+    if (window.AuraSoundNative || !navigator.mediaSession?.setPositionState || !Number.isFinite(duration) || duration <= 0)
+      return;
+    try {
+      navigator.mediaSession.setPositionState({ duration, position: Math.max(0, Math.min(position, duration)) });
+    } catch (_) {}
   }
 
   updateMediaSession(track) {
-    if (window.AuraSoundNative) {
-      return;
+    if (window.AuraSoundNative || !navigator.mediaSession) return;
+    const session = navigator.mediaSession;
+    const player = this.player;
+    if (!this.mediaHandlersBound) {
+      const actions = {
+        play: () => player.play().catch(() => {}),
+        pause: () => player.pause(),
+        previoustrack: () => this.playPrev(),
+        nexttrack: () => this.playNext(true),
+        seekbackward: details => player.seekTo(player.getCurrentTime() - (details.seekOffset || 10)),
+        seekforward: details => player.seekTo(player.getCurrentTime() + (details.seekOffset || 10)),
+        seekto: details => player.seekTo(details.seekTime),
+        stop: () => {
+          player.pause();
+          player.seekTo(0);
+        }
+      };
+      for (const [action, handler] of Object.entries(actions)) {
+        try {
+          session.setActionHandler(action, handler);
+        } catch (_) {}
+      }
+      this.mediaHandlersBound = true;
     }
-
-    if (
-      !('mediaSession' in navigator)
-    ) {
-      return;
-    }
-
     try {
       const artwork = this.getTrackArtworkData(track, null, this.state.playbackContext);
-      navigator.mediaSession.metadata =
-        new MediaMetadata({
-          title:
-            track.title,
-
-          artist:
-            track.artist ||
-            'Unknown Artist',
-
-          album:
-            this.trackAlbumName(track, this.state.playbackContext) ||
-            'AuraSound',
-
-          artwork: artwork ? [{ src: artwork }] : []
-        });
-
-      const set =
-        (
-          action,
-          handler
-        ) => {
-          try {
-            navigator.mediaSession
-              .setActionHandler(
-                action,
-                handler
-              );
-          } catch (_) {}
-        };
-
-      set(
-        'play',
-        () =>
-          this.player.audio
-            .play()
-            .catch(() => {})
-      );
-
-      set(
-        'pause',
-        () =>
-          this.player.audio.pause()
-      );
-
-      set(
-        'previoustrack',
-        () => this.playPrev()
-      );
-
-      set(
-        'nexttrack',
-        () =>
-          this.playNext(true)
-      );
-
-      set(
-        'seekbackward',
-        details => {
-          this.player.audio.currentTime =
-            Math.max(
-              0,
-              this.player.audio.currentTime -
-                (
-                  details.seekOffset ||
-                  10
-                )
-            );
-        }
-      );
-
-      set(
-        'seekforward',
-        details => {
-          this.player.audio.currentTime =
-            Math.min(
-              this.player.audio.duration ||
-                Infinity,
-              this.player.audio.currentTime +
-                (
-                  details.seekOffset ||
-                  10
-                )
-            );
-        }
-      );
-
-      set(
-        'seekto',
-        details => {
-          if (
-            details.fastSeek &&
-            'fastSeek' in
-              this.player.audio
-          ) {
-            this.player.audio.fastSeek(
-              details.seekTime
-            );
-          } else {
-            this.player.audio.currentTime =
-              details.seekTime;
-          }
-        }
-      );
-
-      set(
-        'stop',
-        () => {
-          this.player.audio.pause();
-          this.player.audio.currentTime =
-            0;
-        }
-      );
-
-      if (
-        'setPositionState' in
-        navigator.mediaSession &&
-        Number.isFinite(
-          this.player.audio.duration
-        ) &&
-        this.player.audio.duration >
-          0
-      ) {
-        navigator.mediaSession.setPositionState(
-          {
-            duration:
-              this.player.audio.duration,
-
-            playbackRate:
-              this.player.audio.playbackRate ||
-              1,
-
-            position:
-              Math.min(
-                this.player.audio.currentTime,
-                this.player.audio.duration
-              )
-          }
-        );
-      }
-    } catch (err) {
-      console.warn(
-        '[AuraSound MediaSession]',
-        err
-      );
+      session.metadata = new MediaMetadata({
+        title: track.title,
+        artist: track.artist || 'Unknown Artist',
+        album: this.trackAlbumName(track, this.state.playbackContext) || 'AuraSound',
+        artwork: artwork ? [{ src: artwork }] : []
+      });
+      this.updateMediaPosition(player.getCurrentTime(), player.duration);
+    } catch (error) {
+      console.warn('[AuraSound MediaSession]', error);
     }
   }
 
   safeApplyMarquee() {
     if (this._marqueeFrame || document.visibilityState === 'hidden') return;
-    this._marqueeFrame = requestAnimationFrame(
-      () => {
-        this._marqueeFrame = 0;
-        const viewports =
-          document.querySelectorAll(
-            '.track-title-viewport, .track-artist-viewport, .quick-title-viewport'
-          );
+    this._marqueeFrame = requestAnimationFrame(() => {
+      this._marqueeFrame = 0;
+      const viewports = document.querySelectorAll('.track-title-viewport, .track-artist-viewport, .quick-title-viewport');
 
-        const measurements = [];
-        for (const viewport of viewports) {
-          const content = viewport.querySelector('.marquee-content');
-          const width = viewport.clientWidth;
-          if (content && width) measurements.push({ content, width, textWidth: content.offsetWidth });
-        }
+      const measurements = [];
+      for (const viewport of viewports) {
+        const content = viewport.querySelector('.marquee-content');
+        const width = viewport.clientWidth;
+        if (content && width) measurements.push({ content, width, textWidth: content.offsetWidth });
+      }
 
-        for (const { content, width, textWidth } of measurements) {
-          if (textWidth > width + 2) {
-            const period = textWidth + 32;
-            const scrollDistance = `-${period}px`;
-            if (content.style.getPropertyValue('--scroll-dist') !== scrollDistance) {
-              content.style.setProperty('--scroll-dist', scrollDistance);
-              content.style.setProperty('--marquee-duration', `${period / 30}s`);
-            }
-            // The mini player has separate title, separator and artist styles.
-            const parts = content.children.length ? content.children : [content];
-            for (const part of parts) {
-              const text = part.textContent.trim();
-              if (part.dataset.marqueeText !== text) part.dataset.marqueeText = text;
-            }
-            content.style.removeProperty('transform');
-            content.classList.add('marquee-anim');
-          } else {
-            content.classList.remove('marquee-anim');
-            content.style.removeProperty('--scroll-dist');
-            content.style.removeProperty('--marquee-duration');
-            if (content.style.transform !== 'translateX(0)') content.style.transform = 'translateX(0)';
+      for (const { content, width, textWidth } of measurements) {
+        if (textWidth > width + 2) {
+          const period = textWidth + 32;
+          const scrollDistance = `-${period}px`;
+          if (content.style.getPropertyValue('--scroll-dist') !== scrollDistance) {
+            content.style.setProperty('--scroll-dist', scrollDistance);
+            content.style.setProperty('--marquee-duration', `${period / 30}s`);
           }
+          const parts = content.children.length ? content.children : [content];
+          for (const part of parts) {
+            const text = part.textContent.trim();
+            if (part.dataset.marqueeText !== text) part.dataset.marqueeText = text;
+          }
+          content.style.removeProperty('transform');
+          content.classList.add('marquee-anim');
+        } else {
+          content.classList.remove('marquee-anim');
+          content.style.removeProperty('--scroll-dist');
+          content.style.removeProperty('--marquee-duration');
+          if (content.style.transform !== 'translateX(0)') content.style.transform = 'translateX(0)';
         }
       }
-    );
+    });
   }
 
   updateActiveTrackHighlights() {
@@ -7530,17 +5946,17 @@ class App {
   updateTrackRowHighlight(row) {
     const { id, contextType, contextId } = row.dataset;
     const matchesSong = id != null && id === String(this.state.currentTrackId);
-    const active = contextType
-      ? this.isCurrentCollection(contextType, contextId) && (id == null || matchesSong)
-      : matchesSong;
+    // Search results identify the song regardless of which collection started it.
+    const active = !contextType || contextType === 'search'
+      ? matchesSong
+      : this.isCurrentCollection(contextType, contextId) && (id == null || matchesSong);
     row.classList.toggle('playing', active);
-    row.classList.toggle('wave-running', Boolean(active && id && contextType && this.state.isPlaying));
+    row.classList.toggle('wave-running', Boolean(active && contextType && this.state.isPlaying));
   }
 
   isCurrentCollection(type, id) {
     const context = this.state.playbackContext;
-    return Boolean(this.state.currentTrackId && id != null && context?.type === type
-      && String(context.id) === String(id));
+    return Boolean(this.state.currentTrackId && id != null && context?.type === type && String(context.id) === String(id));
   }
 
   updatePlaylistPlayButton() {
@@ -7559,10 +5975,7 @@ class App {
       button.setAttribute('aria-label', isPlaying ? '일시정지' : '전체 재생');
     });
   }
-
 }
-
-let app;
 
 window.addEventListener('pagehide', () => {
   if (window.app && window.app.state?.currentTrackId) {
@@ -7585,7 +5998,6 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     app.syncNativeQueue();
     app.sendNativeMessage('repeat', { mode: app.state.repeatMode });
-    app.sendNativeMessage('shuffle', { enabled: app.state.isShuffle });
   }
 });
 
@@ -7595,15 +6007,15 @@ window.__auraSoundBackupResult = (type, payload) => {
   }
 };
 
-window.addEventListener(
-  'DOMContentLoaded',
-  () => {
-    app = new App();
-    window.app = app;
-    const shell = document.getElementById('playback-shell');
-    app.init().finally(() => shell.removeAttribute('aria-busy')).catch(error => {
+window.addEventListener('DOMContentLoaded', () => {
+  const app = new App();
+  window.app = app;
+  const shell = document.getElementById('playback-shell');
+  app
+    .init()
+    .finally(() => shell.removeAttribute('aria-busy'))
+    .catch(error => {
       console.error('[AuraSound] 보관함 열기 실패', error);
       alert('보관함을 열지 못했습니다. 앱 데이터와 음악 파일을 그대로 두고 앱을 다시 열어 주세요.');
     });
-  }
-);
+});

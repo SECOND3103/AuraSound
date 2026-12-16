@@ -28,6 +28,9 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.splashscreen.SplashScreen;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.MimeTypes;
@@ -53,7 +56,6 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -73,7 +75,7 @@ public class MainActivity extends BridgeActivity {
     private static volatile String currentView = "home";
     private static volatile boolean overlayOpen = false;
     private static WeakReference<WebView> webViewRef;
-    private volatile boolean inMultiWindow;
+    private static volatile QueueIndices filteredQueue;
     private SplitWindowScroll splitScroll;
     private boolean requestedPlaybackNotifications;
     private File currentImportFile;
@@ -89,55 +91,176 @@ public class MainActivity extends BridgeActivity {
     private final AudioAttributes musicAttributes = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
     private final MediaRouter.SimpleCallback mediaRouteChanges = new MediaRouter.SimpleCallback() {
-        @Override public void onRouteSelected(MediaRouter router, int type, MediaRouter.RouteInfo route) { updateAudioOutput(); }
+        @Override public void onRouteSelected(MediaRouter router, int type, MediaRouter.RouteInfo route) {
+            AuraSoundPlaybackService.preferOutput(null);
+            updateAudioOutput();
+        }
+        @Override public void onRouteAdded(MediaRouter router, MediaRouter.RouteInfo route) { updateAudioOutput(); }
+        @Override public void onRouteRemoved(MediaRouter router, MediaRouter.RouteInfo route) { updateAudioOutput(); }
         @Override public void onRouteChanged(MediaRouter router, MediaRouter.RouteInfo route) { updateAudioOutput(); }
     };
+    private final Runnable refreshSettledOutput = this::updateAudioOutput;
+    private void outputDevicesChanged() {
+        updateAudioOutput();
+        mainHandler.removeCallbacks(refreshSettledOutput);
+        mainHandler.postDelayed(refreshSettledOutput, 450);
+    }
+
     private final AudioDeviceCallback audioDeviceChanges = new AudioDeviceCallback() {
-        @Override public void onAudioDevicesAdded(AudioDeviceInfo[] devices) { updateAudioOutput(); }
-        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] devices) { updateAudioOutput(); }
+        @Override public void onAudioDevicesAdded(AudioDeviceInfo[] devices) { outputDevicesChanged(); }
+        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] devices) { outputDevicesChanged(); }
     };
 
+    private final Map<String, MediaRouter.RouteInfo> outputRoutes = new HashMap<>();
+    private final Map<String, AudioDeviceInfo> outputDevices = new HashMap<>();
+    private int outputRequest;
+
+    private static String outputKind(AudioDeviceInfo device) {
+        switch (device.getType()) {
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case AudioDeviceInfo.TYPE_BLE_SPEAKER:
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+            case AudioDeviceInfo.TYPE_HEARING_AID:
+                return "bluetooth";
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return "wired";
+            case AudioDeviceInfo.TYPE_HDMI:
+            case AudioDeviceInfo.TYPE_HDMI_ARC:
+            case AudioDeviceInfo.TYPE_HDMI_EARC:
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+                return "speaker";
+            default: return "";
+        }
+    }
+
+    private JSONObject output(String id, String kind, String name, boolean speaker) {
+        Map<String, Object> item = new HashMap<>();
+        item.put("id", id);
+        item.put("kind", kind);
+        item.put("name", name);
+        item.put("speaker", speaker);
+        return new JSONObject(item);
+    }
+
     private void updateAudioOutput() {
+        updateAudioOutput(false);
+    }
+
+    private void updateAudioOutput(boolean failed) {
         AudioManager audio = getSystemService(AudioManager.class);
         MediaRouter router = getSystemService(MediaRouter.class);
-        MediaRouter.RouteInfo route = router.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
-        boolean bluetoothRoute = route != null && route.getDeviceType() == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH;
-        String kind = "";
-        CharSequence name = "";
-        java.util.List<AudioDeviceInfo> devices = Build.VERSION.SDK_INT >= 33
-                ? audio.getAudioDevicesForAttributes(musicAttributes) : java.util.Collections.emptyList();
+        MediaRouter.RouteInfo selected = router.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+        MediaRouter.RouteInfo local = router.getDefaultRoute();
+        String kind = "", name = "";
+        boolean speaker = false;
+        AudioDeviceInfo[] devices = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        outputDevices.clear();
+        boolean hasBluetoothSink = false;
         for (AudioDeviceInfo device : devices) {
-            switch (device.getType()) {
-                case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
-                case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
-                case AudioDeviceInfo.TYPE_BLE_HEADSET:
-                case AudioDeviceInfo.TYPE_HEARING_AID:
-                    kind = "bluetooth";
-                    name = bluetoothRoute ? route.getName() : device.getProductName();
-                    break;
-                case AudioDeviceInfo.TYPE_WIRED_HEADSET:
-                case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
-                case AudioDeviceInfo.TYPE_USB_HEADSET:
-                    kind = "wired";
-                    name = "유선 이어폰";
-                    break;
-                default: continue;
-            }
-            break;
+            String type = outputKind(device);
+            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) outputDevices.put("local", device);
+            else if (!type.isEmpty()) outputDevices.put("device:" + device.getId(), device);
+            if (type.equals("bluetooth")) hasBluetoothSink = true;
         }
-        if (devices.isEmpty()) {
-            if (bluetoothRoute) {
-                kind = "bluetooth";
-                name = route.getName();
-            } else if (audio.isWiredHeadsetOn()) {
-                kind = "wired";
-                name = "유선 이어폰";
+        boolean bluetoothRoute = selected != null
+                && selected.getDeviceType() == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH;
+        if (selected != null && selected != local && selected.isEnabled() && (!bluetoothRoute || hasBluetoothSink)) {
+            kind = bluetoothRoute ? "bluetooth" : "speaker";
+            name = selected.getName().toString();
+            speaker = !bluetoothRoute;
+        } else if (audio.isWiredHeadsetOn()) {
+            kind = "wired";
+            name = "유선 이어폰";
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            for (AudioDeviceInfo device : audio.getAudioDevicesForAttributes(musicAttributes)) {
+                String type = outputKind(device);
+                if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    if (selected == null || selected.getPlaybackType() != MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE || bluetoothRoute) {
+                        kind = "";
+                        name = "";
+                        speaker = false;
+                    }
+                    break;
+                }
+                if (type.isEmpty() || !outputDevices.containsKey("device:" + device.getId())) continue;
+                if (!type.equals(kind) || type.equals("bluetooth") || name.isEmpty()) name = device.getProductName().toString();
+                kind = type;
+                speaker = type.equals("speaker") || device.getType() == AudioDeviceInfo.TYPE_BLE_SPEAKER;
+                break;
             }
         }
-        if (kind.equals("bluetooth") && (name == null || name.length() == 0)) name = "블루투스 오디오";
+        AudioDeviceInfo preferred = AuraSoundPlaybackService.preferredOutput();
+        if (preferred != null) {
+            String id = preferred.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ? "local" : "device:" + preferred.getId();
+            AudioDeviceInfo connected = outputDevices.get(id);
+            if (connected == null || connected.getType() != preferred.getType()) {
+                AuraSoundPlaybackService.preferOutput(null);
+                preferred = null;
+            } else {
+                preferred = connected;
+                kind = outputKind(preferred);
+                name = kind.isEmpty() ? "" : preferred.getProductName().toString();
+                speaker = kind.equals("speaker") || preferred.getType() == AudioDeviceInfo.TYPE_BLE_SPEAKER;
+            }
+        }
+        Map<String, JSONObject> choices = new LinkedHashMap<>();
+        outputRoutes.clear();
+        outputRoutes.put("local", local);
+        if (!kind.isEmpty()) choices.put("local", output("local", "", "", false));
+        for (int i = 0; i < router.getRouteCount(); i++) {
+            MediaRouter.RouteInfo route = router.getRouteAt(i);
+            if (route == local || (route == selected && preferred == null) || !route.isEnabled()
+                    || (route.getSupportedTypes() & MediaRouter.ROUTE_TYPE_LIVE_AUDIO) == 0) continue;
+            String label = route.getName().toString();
+            if (label.equals(name)) continue;
+            String type = route.getDeviceType() == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH ? "bluetooth" : "speaker";
+            if (type.equals("bluetooth")) {
+                boolean connected = false;
+                for (AudioDeviceInfo device : devices) {
+                    if ("bluetooth".equals(outputKind(device)) && label.equalsIgnoreCase(device.getProductName().toString())) {
+                        connected = true;
+                        break;
+                    }
+                }
+                if (!connected) continue;
+            }
+            String id = "route:" + System.identityHashCode(route);
+            outputRoutes.put(id, route);
+            choices.put(label, output(id, type, label, type.equals("speaker")));
+        }
+        for (AudioDeviceInfo device : devices) {
+            String type = outputKind(device);
+            if (type.isEmpty()) continue;
+            String label = device.getProductName().toString();
+            if (label.isEmpty() || label.equals(name) || (kind.equals("wired") && type.equals(kind))) continue;
+            choices.putIfAbsent(label, output("device:" + device.getId(), type, label,
+                    type.equals("speaker") || device.getType() == AudioDeviceInfo.TYPE_BLE_SPEAKER));
+        }
+        Map<String, Object> state = new HashMap<>();
+        state.put("failed", failed);
+        state.put("speaker", speaker);
+        state.put("routes", new JSONArray(choices.values()));
+        state.put("tablet", getResources().getConfiguration().smallestScreenWidthDp >= 600);
         getBridge().getWebView().evaluateJavascript("window.app?.setAudioOutput("
-                + JSONObject.quote(kind) + "," + JSONObject.quote(name.toString()) + ","
-                + (Build.VERSION.SDK_INT >= 34) + ")", null);
+                + JSONObject.quote(kind) + "," + JSONObject.quote(name) + ","
+                + "false," + new JSONObject(state) + ")", null);
+    }
+
+    private void showDeviceSettings(String action) {
+        try {
+            startActivity(new Intent(action));
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            android.widget.Toast.makeText(this, "기기 설정에서 오디오 출력을 확인해 주세요.", android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (getBridge() != null) updateAudioOutput();
     }
 
     @Override
@@ -162,9 +285,9 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle bundle) {
         SplashScreen.installSplashScreen(this);
         super.onCreate(bundle);
-        inMultiWindow = isInMultiWindowMode();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SPLIT_TOUCH);
         WebView webView = getBridge().getWebView();
+        webView.setVerticalScrollBarEnabled(false);
         splitScroll = new SplitWindowScroll(this, webView);
         webView.setOnTouchListener(splitScroll);
         webViewRef = new WeakReference<>(webView);
@@ -192,6 +315,11 @@ public class MainActivity extends BridgeActivity {
             if (webView == null) {
                 MainActivity.this.finish();
             } else {
+                WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(webView);
+                if (insets != null && insets.isVisible(WindowInsetsCompat.Type.ime())) {
+                    new WindowInsetsControllerCompat(getWindow(), webView).hide(WindowInsetsCompat.Type.ime());
+                    return;
+                }
                 webView.evaluateJavascript("window.app && typeof window.app.handleBackNavigation === 'function' ? window.app.handleBackNavigation() : false;", new ValueCallback() {
                     @Override
                     public final void onReceiveValue(Object obj) {
@@ -206,12 +334,6 @@ public class MainActivity extends BridgeActivity {
                 MainActivity.this.finish();
             }
         }
-    }
-
-    @Override
-    public void onMultiWindowModeChanged(boolean inMultiWindowMode) {
-        super.onMultiWindowModeChanged(inMultiWindowMode);
-        inMultiWindow = inMultiWindowMode;
     }
 
     @Override
@@ -295,7 +417,6 @@ public class MainActivity extends BridgeActivity {
         String strOptString4 = jSONObject.optString("album", "");
         String strOptString5 = jSONObject.optString("artworkData", "");
         String strOptString6 = jSONObject.optString("filePath", "");
-        float fOptDouble = (float) jSONObject.optDouble("speed", 1.0d);
         File fileResolveMusicFile = resolveMusicFile(strOptString6);
         if (fileResolveMusicFile == null || !fileResolveMusicFile.isFile()) {
             sendMediaAction("error", null);
@@ -313,13 +434,16 @@ public class MainActivity extends BridgeActivity {
                 strOptString = fileResolveMusicFile.getName();
             }
             mediaController.setMediaItem(builder.setMediaId(strOptString).setUri(Uri.fromFile(fileResolveMusicFile)).setMediaMetadata(albumTitle.build()).build(), Math.round(Math.max(0.0d, jSONObject.optDouble("position", 0.0d)) * 1000.0d));
-            if (fOptDouble <= 0.0f) {
-                fOptDouble = 1.0f;
-            }
-            mediaController.setPlaybackSpeed(fOptDouble);
             mediaController.prepare();
             mediaController.pause();
         }
+    }
+
+    static String queueArtwork(JSONArray items, int index, JSONObject item) {
+        // Use the original queue index even if a missing audio file was skipped.
+        int sourceIndex = item.optInt("artworkIndex", -1);
+        JSONObject source = sourceIndex >= 0 && sourceIndex < index ? items.optJSONObject(sourceIndex) : null;
+        return (source != null ? source : item).optString("artworkData", "");
     }
 
     public void syncQueueIntoPlayer(final JSONObject jSONObject) {
@@ -338,7 +462,8 @@ public class MainActivity extends BridgeActivity {
         try {
             JSONArray jSONArrayOptJSONArray = jSONObject.optJSONArray("items");
             if (jSONArrayOptJSONArray != null && jSONArrayOptJSONArray.length() != 0) {
-                ArrayList arrayList = new ArrayList();
+                ArrayList<MediaItem> arrayList = new ArrayList<>();
+                QueueIndices indices = new QueueIndices(jSONArrayOptJSONArray.length());
                 HashMap<String, byte[]> artworkCache = new HashMap<>();
                 int i = 0;
                 while (true) {
@@ -349,7 +474,7 @@ public class MainActivity extends BridgeActivity {
                     JSONObject jSONObjectOptJSONObject = jSONArrayOptJSONArray.optJSONObject(i);
                     if (jSONObjectOptJSONObject != null && (fileResolveMusicFile = resolveMusicFile(jSONObjectOptJSONObject.optString("filePath", ""))) != null && fileResolveMusicFile.isFile()) {
                         MediaMetadata.Builder albumTitle = new MediaMetadata.Builder().setTitle(jSONObjectOptJSONObject.optString("title", "AuraSound")).setArtist(jSONObjectOptJSONObject.optString("artist", "")).setAlbumTitle(jSONObjectOptJSONObject.optString("album", ""));
-                        String artwork = jSONObjectOptJSONObject.optString("artworkData", "");
+                        String artwork = queueArtwork(jSONArrayOptJSONArray, i, jSONObjectOptJSONObject);
                         byte[] bArrDecodeArtwork = artworkCache.get(artwork);
                         if (bArrDecodeArtwork == null && !artwork.isEmpty()) {
                             bArrDecodeArtwork = decodeArtwork(artwork);
@@ -358,6 +483,7 @@ public class MainActivity extends BridgeActivity {
                         if (bArrDecodeArtwork != null && bArrDecodeArtwork.length > 0) {
                             albumTitle.setArtworkData(bArrDecodeArtwork, 3);
                         }
+                        indices.include(i);
                         arrayList.add(new MediaItem.Builder().setMediaId(jSONObjectOptJSONObject.optString("trackId", fileResolveMusicFile.getName())).setUri(Uri.fromFile(fileResolveMusicFile)).setMediaMetadata(albumTitle.build()).build());
                     }
                     i++;
@@ -372,66 +498,45 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
                 String strOptString = jSONObject.optString("currentTrackId", "");
-                if (strOptString.isEmpty()) {
+                filteredQueue = arrayList.size() == jSONArrayOptJSONArray.length() ? null : indices;
+                int requestedIndex = indices.playerIndex(jSONObject.optInt("index", -1));
+                iMax = requestedIndex;
+                if (!strOptString.isEmpty() && (iMax < 0 || !strOptString.equals(arrayList.get(iMax).mediaId))) {
+                    // Legacy messages can lack an index. Only fall back to ID lookup in that case
+                    // or if the requested slot no longer matches the current track.
                     iMax = -1;
-                } else {
-                    iMax = 0;
-                    while (true) {
-                        if (iMax >= arrayList.size()) {
-                            iMax = -1;
+                    for (int j = 0; j < arrayList.size(); j++) {
+                        if (strOptString.equals(arrayList.get(j).mediaId)) {
+                            iMax = j;
                             break;
-                        } else if (strOptString.equals(((MediaItem) arrayList.get(iMax)).mediaId)) {
-                            break;
-                        } else {
-                            iMax++;
                         }
                     }
-                }
-                if (iMax < 0 && strOptString.isEmpty()) {
-                    JSONObject jSONObjectOptJSONObject2 = jSONArrayOptJSONArray.optJSONObject(Math.max(0, jSONObject.optInt("index", 0)));
-                    String strOptString2 = jSONObjectOptJSONObject2 == null ? "" : jSONObjectOptJSONObject2.optString("trackId", "");
-                    if (!strOptString2.isEmpty()) {
-                        for (int i2 = 0; i2 < arrayList.size(); i2++) {
-                            if (strOptString2.equals(((MediaItem) arrayList.get(i2)).mediaId)) {
-                                iMax = i2;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (iMax < 0) {
-                    if (!strOptString.isEmpty()) {
+                    if (iMax < 0) {
                         mediaController.pause();
                         mediaController.clearMediaItems();
                         sendMediaAction("error", null);
                         return;
                     }
-                    iMax = Math.max(0, Math.min(jSONObject.optInt("index", 0), arrayList.size() - 1));
                 }
+                if (iMax < 0) iMax = 0;
                 if (mediaController.getCurrentMediaItem() != null) {
                     str = mediaController.getCurrentMediaItem().mediaId;
                 }
-                String str2 = ((MediaItem) arrayList.get(iMax)).mediaId;
+                String str2 = arrayList.get(iMax).mediaId;
+                // A new play request can target the current item. Ordinary queue edits preserve its position.
+                boolean restart = jSONObject.optBoolean("restart", false);
+                long positionMs = restart ? 0L : Math.max(0L, Math.round(jSONObject.optDouble("position", 0.0d) * 1000.0d));
                 if (!str.isEmpty() && str.equals(str2)) {
-                    HashSet hashSet = new HashSet();
-                    Iterator it = arrayList.iterator();
-                    while (it.hasNext()) {
-                        hashSet.add(((MediaItem) it.next()).mediaId);
-                    }
+                    HashSet<String> hashSet = new HashSet<>();
+                    for (MediaItem item : arrayList) hashSet.add(item.mediaId);
                     for (int mediaItemCount = mediaController.getMediaItemCount() - 1; mediaItemCount >= 0; mediaItemCount--) {
                         if (!hashSet.contains(mediaController.getMediaItemAt(mediaItemCount).mediaId)) {
                             mediaController.removeMediaItem(mediaItemCount);
                         }
                     }
-                    HashSet<String> existingIds = new HashSet<>();
-                    boolean uniqueItems = hashSet.size() == arrayList.size();
-                    for (int itemIndex = 0; itemIndex < mediaController.getMediaItemCount(); itemIndex++) {
-                        if (!existingIds.add(mediaController.getMediaItemAt(itemIndex).mediaId)) uniqueItems = false;
-                    }
                     for (int i3 = 0; i3 < arrayList.size(); i3++) {
-                        MediaItem mediaItem = (MediaItem) arrayList.get(i3);
-                        int i4 = uniqueItems && i3 < mediaController.getMediaItemCount()
-                                && mediaItem.mediaId.equals(mediaController.getMediaItemAt(i3).mediaId) ? i3 : 0;
+                        MediaItem mediaItem = arrayList.get(i3);
+                        int i4 = i3;
                         while (true) {
                             if (i4 >= mediaController.getMediaItemCount()) {
                                 i4 = -1;
@@ -448,18 +553,24 @@ public class MainActivity extends BridgeActivity {
                             mediaController.moveMediaItem(i4, Math.min(i3, mediaController.getMediaItemCount() - 1));
                         }
                     }
+                    if (mediaController.getMediaItemCount() > arrayList.size()) {
+                        mediaController.removeMediaItems(arrayList.size(), mediaController.getMediaItemCount());
+                    }
                     int playbackState = mediaController.getPlaybackState();
-                    if (playbackState == 1 || playbackState == 4) {
-                        mediaController.seekTo(mediaController.getCurrentMediaItemIndex(), Math.max(0L, Math.round(jSONObject.optDouble("position", 0.0d) * 1000.0d)));
+                    boolean needsPrepare = playbackState == 1 || playbackState == 4;
+                    if (restart || needsPrepare || mediaController.getCurrentMediaItemIndex() != iMax) {
+                        mediaController.seekTo(iMax, positionMs);
+                    }
+                    if (needsPrepare) {
                         mediaController.prepare();
                         mediaController.pause();
                     } else {
                         sendPlaybackState(mediaController.isPlaying(), mediaController.getCurrentPosition(),
-                                Math.max(0L, mediaController.getDuration()), mediaController.getPlaybackParameters().speed, str2);
+                                Math.max(0L, mediaController.getDuration()), 1f, str2);
                     }
                 } else {
                     boolean zIsPlaying = mediaController.isPlaying();
-                    mediaController.setMediaItems(arrayList, iMax, Math.max(0L, Math.round(jSONObject.optDouble("position", 0.0d) * 1000.0d)));
+                    mediaController.setMediaItems(arrayList, iMax, positionMs);
                     mediaController.prepare();
                     if (zIsPlaying) {
                         mediaController.play();
@@ -525,6 +636,7 @@ public class MainActivity extends BridgeActivity {
         if (splitScroll != null) splitScroll.finish();
         getSystemService(MediaRouter.class).removeCallback(mediaRouteChanges);
         getSystemService(AudioManager.class).unregisterAudioDeviceCallback(audioDeviceChanges);
+        mainHandler.removeCallbacks(refreshSettledOutput);
         releaseMediaController();
         super.onStop();
     }
@@ -557,6 +669,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     public static void sendMediaAction(String str, Object obj) {
+        sendMediaAction(str, obj, -1);
+    }
+
+    public static void sendMediaAction(String str, Object obj, int playerIndex) {
+        QueueIndices indices = filteredQueue;
+        final int index = indices == null ? playerIndex : indices.queueIndex(playerIndex);
         final String strValueOf;
         WeakReference<WebView> weakReference = webViewRef;
         final WebView webView = weakReference != null ? weakReference.get() : null;
@@ -574,7 +692,7 @@ public class MainActivity extends BridgeActivity {
         webView.post(new Runnable() {
             @Override
             public final void run() {
-                webView.evaluateJavascript("window.__auraSoundNativeAction && window.__auraSoundNativeAction(" + strQuote + "," + strValueOf + ");", null);
+                webView.evaluateJavascript("window.__auraSoundNativeAction && window.__auraSoundNativeAction(" + strQuote + "," + strValueOf + "," + index + ");", null);
             }
         });
     }
@@ -696,7 +814,7 @@ public class MainActivity extends BridgeActivity {
         if (fileResolveMusicFile == null) {
             return false;
         }
-        return (fileResolveMusicFile.exists() && !fileResolveMusicFile.delete() && fileResolveMusicFile.exists()) ? false : true;
+        return !fileResolveMusicFile.exists() || fileResolveMusicFile.delete() || !fileResolveMusicFile.exists();
     }
 
     public void clearMusicFiles() {
@@ -815,7 +933,7 @@ public class MainActivity extends BridgeActivity {
         }
         try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(destination, 65536))) {
             zip.setLevel(Deflater.BEST_COMPRESSION);
-            BackupMetadata.write(zip, metadata, "1.0.4", formatVersion);
+            BackupMetadata.write(zip, metadata, "1.1.0", formatVersion);
             byte[] buffer = new byte[65536];
             for (Map.Entry<String, File> entry : audioEntries.entrySet()) {
                 zip.putNextEntry(new ZipEntry("music/" + entry.getKey()));
@@ -835,7 +953,6 @@ public class MainActivity extends BridgeActivity {
 
         for (int index = 0; ; index++) {
             String ending = (index == 0 ? "" : "_" + index) + extension;
-            // Keep long UTF-8 names within the filesystem limit without cutting the extension or a character.
             int available = 255 - ending.getBytes(StandardCharsets.UTF_8).length;
             int bytes = 0;
             int end = 0;
@@ -1045,7 +1162,6 @@ public class MainActivity extends BridgeActivity {
                         } else {
                             String registered = libraryCatalog.readRecord("tracks", trackId);
                             File existing = registered == null ? null : resolveMusicFile(new JSONObject(registered).optString("filePath"));
-                            // Import merges by track ID. Keep a registered audio file in place.
                             boolean reuse = existing != null && existing.isFile() && existing.length() > 0;
                             boolean shared = archiveUses.getOrDefault(entryName, 0) > 1;
                             String destinationName = shared
@@ -1175,11 +1291,6 @@ public class MainActivity extends BridgeActivity {
 
     public class AuraSoundBridge {
         @JavascriptInterface
-        public boolean isInMultiWindow() {
-            return inMultiWindow;
-        }
-
-        @JavascriptInterface
         public String listMusicFiles() throws IOException {
             return storedMusicNames().toString();
         }
@@ -1201,7 +1312,6 @@ public class MainActivity extends BridgeActivity {
                 String duration = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 if (duration != null) metadata.put("duration", Long.parseLong(duration) / 1000.0);
             } catch (RuntimeException unreadableTags) {
-                // Media3 also plays some formats that the platform tag reader cannot inspect.
                 if (!name.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|mp4|m4a|aac|flac|wav|ogg|opus|wma|aif|aiff|alac|mka|amr|webm)$")) return null;
             } finally {
                 tags.release();
@@ -1217,10 +1327,60 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void openAudioOutput() {
-            if (Build.VERSION.SDK_INT >= 34) {
-                runOnUiThread(() -> android.media.MediaRouter2.getInstance(MainActivity.this).showSystemOutputSwitcher());
-            }
+        public void shareText(String text) {
+            if (text == null || text.trim().isEmpty() || text.length() > 65536) return;
+            runOnUiThread(() -> {
+                Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+                startActivity(Intent.createChooser(send, "공유하기"));
+            });
+        }
+
+        @JavascriptInterface
+        public void openBluetoothSettings() {
+            runOnUiThread(() -> showDeviceSettings(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
+        }
+
+        @JavascriptInterface
+        public void selectAudioOutput(String id) {
+            runOnUiThread(() -> {
+                int request = ++outputRequest;
+                MediaRouter router = getSystemService(MediaRouter.class);
+                MediaRouter.RouteInfo target = outputRoutes.get(id);
+                AudioDeviceInfo device = outputDevices.get(id);
+                int type = MediaRouter.ROUTE_TYPE_LIVE_AUDIO;
+                try {
+                    if (target == null || !target.isEnabled()) {
+                        updateAudioOutput(device == null || !AuraSoundPlaybackService.preferOutput(device));
+                        return;
+                    }
+                    if (target == router.getSelectedRoute(type)) {
+                        if (device != null) {
+                            updateAudioOutput(!AuraSoundPlaybackService.preferOutput(device));
+                        } else if (AuraSoundPlaybackService.preferredOutput() != null) {
+                            AuraSoundPlaybackService.preferOutput(null);
+                            updateAudioOutput();
+                        } else {
+                            updateAudioOutput();
+                        }
+                        return;
+                    }
+                    AuraSoundPlaybackService.preferOutput(null);
+                    router.selectRoute(type, target);
+                } catch (SecurityException | IllegalArgumentException denied) {
+                    updateAudioOutput(true);
+                    return;
+                }
+                mainHandler.postDelayed(() -> {
+                    if (request != outputRequest || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
+                    updateAudioOutput(router.getSelectedRoute(type) != target);
+                }, 1500);
+            });
+        }
+
+        @JavascriptInterface
+        public String getPreviewFileUri(String relativePath) {
+            File file = resolveMusicFile(relativePath);
+            return file != null && file.isFile() ? Uri.fromFile(file).toString() : "";
         }
 
         @JavascriptInterface
@@ -1257,6 +1417,16 @@ public class MainActivity extends BridgeActivity {
                     webView.evaluateJavascript(string, null);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public long getSleepTimerDeadline() {
+            return AuraSoundPlaybackService.getSleepDeadline();
+        }
+
+        @JavascriptInterface
+        public void setSleepTimerDeadline(long deadline) {
+            MainActivity.this.runOnUiThread(() -> AuraSoundPlaybackService.setSleepDeadline(deadline));
         }
 
         @JavascriptInterface
@@ -1351,16 +1521,6 @@ public class MainActivity extends BridgeActivity {
                             MainActivity.this.syncQueueIntoPlayer(jSONObject);
                         }
                         break;
-                    case 109641799:
-                        if (strOptString.equals("speed")) {
-                            MainActivity.this.withMediaController(new Consumer() {
-                                @Override
-                                public final void accept(Object obj) {
-                                    ((MediaController) obj).setPlaybackSpeed((float) Math.max(0.1d, jSONObject.optDouble("speed", 1.0d)));
-                                }
-                            });
-                        }
-                        break;
                     case 110621003:
                         if (strOptString.equals("track")) {
                             MainActivity.this.loadTrackIntoPlayer(jSONObject);
@@ -1400,7 +1560,6 @@ public class MainActivity extends BridgeActivity {
             mediaController.clearMediaItems();
             mediaController.setRepeatMode(0);
             mediaController.setShuffleModeEnabled(false);
-            mediaController.setPlaybackSpeed(1.0f);
             mediaController.setVolume(0.15f);
             MainActivity.this.getSharedPreferences("aurasound_playback", 0).edit().clear().putFloat("volume", 0.15f).apply();
         }

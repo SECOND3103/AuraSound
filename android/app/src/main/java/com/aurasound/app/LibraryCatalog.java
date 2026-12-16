@@ -10,7 +10,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** The Android library is independent of the WebView's origin and storage quota. */
 public final class LibraryCatalog extends SQLiteOpenHelper {
     LibraryCatalog(Context context) {
         super(context.getApplicationContext(), "library.db", null, 1);
@@ -44,7 +43,6 @@ public final class LibraryCatalog extends SQLiteOpenHelper {
     }
 
     @JavascriptInterface public String readRecord(String store, String id) {
-        // A cover or saved queue can exceed the size of an Android CursorWindow.
         try (SQLiteStatement query = getReadableDatabase().compileStatement("SELECT value FROM records WHERE store=? AND id=?")) {
             query.bindString(1, store);
             query.bindString(2, id);
@@ -56,10 +54,8 @@ public final class LibraryCatalog extends SQLiteOpenHelper {
         }
     }
 
-    @JavascriptInterface public void putRecords(String store, String json) throws JSONException {
-        SQLiteDatabase db = getWritableDatabase();
-        JSONArray records = new JSONArray(json);
-        db.beginTransaction();
+    private void putRecords(SQLiteDatabase db, String store, JSONArray records) throws JSONException {
+        if (records.length() == 0) return;
         try (SQLiteStatement insert = db.compileStatement("INSERT OR REPLACE INTO records(store,id,value) VALUES(?,?,?)")) {
             insert.bindString(1, store);
             for (int i = 0; i < records.length(); i++) {
@@ -68,6 +64,35 @@ public final class LibraryCatalog extends SQLiteOpenHelper {
                 insert.bindString(3, record.toString());
                 insert.execute();
             }
+        }
+    }
+
+    @JavascriptInterface public void putRecords(String store, String json) throws JSONException {
+        SQLiteDatabase db = getWritableDatabase();
+        JSONArray records = new JSONArray(json);
+        db.beginTransaction();
+        try {
+            putRecords(db, store, records);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    @JavascriptInterface public void removeTracks(String ids, String playlists, String entries) throws JSONException {
+        SQLiteDatabase db = getWritableDatabase();
+        JSONArray trackIds = new JSONArray(ids);
+        JSONArray updatedPlaylists = new JSONArray(playlists);
+        JSONArray updatedState = new JSONArray(entries);
+        db.beginTransaction();
+        try (SQLiteStatement delete = db.compileStatement(
+                "DELETE FROM records WHERE store='tracks' AND id=?")) {
+            for (int i = 0; i < trackIds.length(); i++) {
+                delete.bindString(1, trackIds.getString(i));
+                delete.executeUpdateDelete();
+            }
+            putRecords(db, "playlists", updatedPlaylists);
+            putRecords(db, "appState", updatedState);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -79,7 +104,6 @@ public final class LibraryCatalog extends SQLiteOpenHelper {
     }
 
     @JavascriptInterface public void clearRecords() {
-        // Keep the migration marker so an intentional reset cannot reimport old records.
         getWritableDatabase().delete("records", null, null);
     }
 }

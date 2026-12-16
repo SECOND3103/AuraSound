@@ -24,7 +24,7 @@ export class WebAudioPlayer extends AudioPlayer {
   }
 
   async loadTrack(track, startPosition = 0) {
-    this.setSrc('');
+    this.reset();
     this.currentTrackId = track.id;
     const request = this.loadRequest;
     let file;
@@ -43,7 +43,6 @@ export class WebAudioPlayer extends AudioPlayer {
     this.src = URL.createObjectURL(file);
     this.duration = Number(track.duration) || 0;
     this.element.src = this.src;
-    this.element.playbackRate = this.playbackRate;
     this.element.currentTime = Math.max(0, Number(startPosition) || 0);
     this.updateTime();
     this.updatePlayState();
@@ -82,13 +81,7 @@ export class WebAudioPlayer extends AudioPlayer {
     this.element.volume = this.volume;
   }
 
-  setPlaybackRate(speed) {
-    super.setPlaybackRate(speed);
-    this.element.playbackRate = this.playbackRate;
-  }
-
-  setSrc(value) {
-    if (value) return;
+  reset() {
     this.loadRequest++;
     this.element.pause();
     if (this.src) {
@@ -96,14 +89,7 @@ export class WebAudioPlayer extends AudioPlayer {
       this.element.load();
       URL.revokeObjectURL(this.src);
     }
-    this.duration = 0;
-    super.setSrc('');
-  }
-
-  releaseTrack(trackId) {
-    if (String(this.currentTrackId) !== String(trackId)) return;
-    this.setSrc('');
-    super.releaseTrack(trackId);
+    super.reset();
   }
 
   updateTime() {
@@ -118,10 +104,5 @@ export class WebAudioPlayer extends AudioPlayer {
     if (this._notifiedPlaying !== playing || this._notifiedTrackId !== this.currentTrackId) {
       this.emit('playstate', playing);
     }
-  }
-
-  destroy() {
-    this.setSrc('');
-    super.destroy();
   }
 }
